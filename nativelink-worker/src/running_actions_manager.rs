@@ -199,6 +199,7 @@ struct SamplerShared {
     state: Mutex<SamplerState>,
     wake: Notify,
     scan_count: AtomicU64,
+    final_sample_timeouts: AtomicU64,
 }
 
 #[cfg(target_os = "linux")]
@@ -250,6 +251,7 @@ impl ProcessGroupMemorySampler {
                 state: Mutex::new(SamplerState::default()),
                 wake: Notify::new(),
                 scan_count: AtomicU64::new(0),
+                final_sample_timeouts: AtomicU64::new(0),
             }),
         }
     }
@@ -275,9 +277,13 @@ impl ProcessGroupMemorySampler {
             (id, start_driver)
         };
         if start_driver {
+            // The task outlives the action that started it, so it gets its
+            // own root span and an empty OpenTelemetry context instead of
+            // inheriting that action's.
             drop(background_spawn!(
-                "process_group_memory_sampler",
-                run_process_group_memory_sampler(self.shared.clone())
+                span: tracing::error_span!(parent: None, "process_group_memory_sampler"),
+                ctx: Some(opentelemetry::Context::new()),
+                fut: run_process_group_memory_sampler(self.shared.clone())
             ));
         } else {
             self.shared.wake.notify_one();
@@ -291,6 +297,11 @@ impl ProcessGroupMemorySampler {
     /// Number of completed scans since the sampler was created.
     pub fn scan_count(&self) -> u64 {
         self.shared.scan_count.load(Ordering::Acquire)
+    }
+
+    /// Number of finished actions whose final sample timed out.
+    pub fn final_sample_timeouts(&self) -> u64 {
+        self.shared.final_sample_timeouts.load(Ordering::Acquire)
     }
 
     /// Whether the background scanning task is currently running.
@@ -352,10 +363,27 @@ impl ProcessGroupMemoryRegistration {
             receiver
         };
         self.shared.wake.notify_one();
-        if let Ok(Ok(peak_memory_kb)) =
-            tokio::time::timeout(RESOURCE_USAGE_FINAL_SAMPLE_TIMEOUT, &mut receiver).await
-        {
-            return peak_memory_kb;
+        match tokio::time::timeout(RESOURCE_USAGE_FINAL_SAMPLE_TIMEOUT, &mut receiver).await {
+            Ok(Ok(peak_memory_kb)) => return peak_memory_kb,
+            Ok(Err(_)) => {}
+            Err(_) => {
+                let timeouts = self
+                    .shared
+                    .final_sample_timeouts
+                    .fetch_add(1, Ordering::AcqRel)
+                    + 1;
+                // Log the 1st, 2nd, 4th, 8th, ... timeout so a stalled scan
+                // is visible without flooding the log.
+                if timeouts.is_power_of_two() {
+                    warn!(
+                        pgid,
+                        timeouts,
+                        timeout_secs = RESOURCE_USAGE_FINAL_SAMPLE_TIMEOUT.as_secs(),
+                        "Final process group memory sample timed out; reporting the peak \
+                         observed so far. A slow /proc scan may be stalling the sampler."
+                    );
+                }
+            }
         }
         let peak_memory_kb = self
             .shared

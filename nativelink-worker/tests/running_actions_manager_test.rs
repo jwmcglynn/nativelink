@@ -4972,11 +4972,17 @@ done
         scans: AtomicU64,
         groups_per_scan: Mutex<Vec<usize>>,
         has_members: AtomicBool,
+        sample_delay_ms: AtomicU64,
     }
 
     #[cfg(target_os = "linux")]
     impl nativelink_worker::running_actions_manager::ProcessGroupProbe for CountingProcessGroupProbe {
         fn sample(&self, pgids: &[u32]) -> Vec<(u32, u64)> {
+            let delay_ms = self.sample_delay_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                // Called on a blocking thread, as the real probe is.
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
             let scan = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
             self.groups_per_scan.lock().unwrap().push(pgids.len());
             pgids
@@ -5040,7 +5046,14 @@ done
             (2..=max_scans).contains(&scans_in_window),
             "expected 2..={max_scans} scans in {elapsed:?}, saw {scans_in_window}"
         );
-        assert_eq!(sampler.scan_count(), probe.scans.load(Ordering::SeqCst));
+        // The sampler counts a scan when it completes and the probe when it
+        // starts, so at most one scan may be in flight between the two reads.
+        let completed_scans = sampler.scan_count();
+        let started_scans = probe.scans.load(Ordering::SeqCst);
+        assert!(
+            (completed_scans..=completed_scans + 1).contains(&started_scans),
+            "sampler counted {completed_scans} scans, probe saw {started_scans}"
+        );
         // Every scan after registration served every group at once.
         let groups_per_scan = probe.groups_per_scan.lock().unwrap().clone();
         assert!(
@@ -5161,10 +5174,44 @@ done
         assert!(status.success());
 
         let peak_memory_kb = registration.finish().await;
+
+        // Do not leave the background member running after the test.
+        let group = libc::pid_t::try_from(pgid).unwrap();
+        assert!(group > 1);
+        // SAFETY: `group` is the process group this test created, and it is
+        // neither our own group (0) nor "every process" (-1).
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+
         assert!(
             peak_memory_kb > 0,
             "expected a nonzero peak for process group {pgid}"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn process_group_memory_sampler_final_sample_timeout_returns_peak_so_far()
+    -> Result<(), Error> {
+        use nativelink_worker::running_actions_manager::ProcessGroupMemorySampler;
+        let probe = Arc::new(CountingProcessGroupProbe::default());
+        probe.has_members.store(true, Ordering::SeqCst);
+        let sampler = ProcessGroupMemorySampler::new(
+            probe.clone(),
+            Duration::from_secs(60),
+            Duration::from_millis(10),
+        );
+
+        let registration = sampler.register(77);
+        wait_for_scans(&probe, 1, Duration::from_millis(10), 200).await?;
+        // Make the final scan outlast the 2 s final-sample bound.
+        probe.sample_delay_ms.store(3000, Ordering::SeqCst);
+
+        let peak_memory_kb = tokio::time::timeout(Duration::from_secs(10), registration.finish())
+            .await
+            .map_err(|_| make_input_err!("finish did not return"))?;
+        assert_eq!(peak_memory_kb, 771, "peak from the scan before the timeout");
+        assert_eq!(sampler.final_sample_timeouts(), 1);
         Ok(())
     }
 }
