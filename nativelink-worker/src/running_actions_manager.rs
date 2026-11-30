@@ -99,95 +99,450 @@ const REQUIRES_WORKER_PROTOCOL_PROPERTY: &str = "requires-worker-protocol";
 const DEFAULT_HISTORICAL_RESULTS_STRATEGY: UploadCacheResultsStrategy =
     UploadCacheResultsStrategy::FailuresOnly;
 
+/// How often the shared sampler rescans `/proc` while any action is running.
+///
+/// Peak memory is a coarse capacity signal reported once per action (the
+/// scheduler keeps it in MiB), so one-second resolution is enough. A scan
+/// costs an open and a read of `/proc/<pid>/stat` for every process on the
+/// host, which on a worker host with a few thousand processes is several
+/// milliseconds of kernel time. One scan serves every registered process
+/// group, so this cost does not grow with the number of running actions.
 #[cfg(target_os = "linux")]
-const RESOURCE_USAGE_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+const RESOURCE_USAGE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Minimum idle gap between the end of one scan and the start of the next
+/// when a scan is requested early: when an action starts (so actions shorter
+/// than the interval still get a sample) or when an action finishes while its
+/// process group still has members. This caps the worker at four scans per
+/// second in total, which is what a single action cost with the previous
+/// per-action 250 ms sampler. The tradeoff is that an action starting just
+/// after a scan waits up to this long for its first sample, so an action that
+/// exits sooner and leaves no group members behind may report no peak.
+#[cfg(target_os = "linux")]
+const RESOURCE_USAGE_PROMPT_SCAN_SPACING: Duration = Duration::from_millis(250);
+
+/// Upper bound on how long finishing an action waits for its final sample.
+/// The normal wait is at most the prompt spacing plus one scan; the bound only
+/// matters when procfs is slow and keeps memory sampling from delaying action
+/// completion by more than this.
+#[cfg(target_os = "linux")]
+const RESOURCE_USAGE_FINAL_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bytes read from `/proc/<pid>/stat`. Only the fields up to `pgrp` are
+/// needed: pid, `comm` (at most 64 bytes on current kernels), state, ppid and
+/// pgrp fit well within this. One `read` into a fixed buffer replaces the
+/// growing probe reads that `read_to_string` issues for every process.
+#[cfg(target_os = "linux")]
+const PROC_STAT_READ_BYTES: usize = 512;
+
+/// Source of process-group memory measurements for
+/// [`ProcessGroupMemorySampler`].
+#[cfg(target_os = "linux")]
+pub trait ProcessGroupProbe: Send + Sync + 'static {
+    /// Scans every process once and returns the summed resident memory, in
+    /// KiB, of each requested process group that has at least one readable
+    /// member. Groups without a readable member are omitted. This may block on
+    /// procfs, so the sampler always calls it on a blocking thread.
+    fn sample(&self, pgids: &[u32]) -> Vec<(u32, u64)>;
+
+    /// Returns whether any process is still in the process group. This is
+    /// called from async code and must be cheap and non-blocking.
+    fn group_has_members(&self, pgid: u32) -> bool;
+}
+
+/// [`ProcessGroupProbe`] backed by `/proc`.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcFsProcessGroupProbe;
 
 #[cfg(target_os = "linux")]
-struct ActionResourceUsageSampler {
-    stop_tx: watch::Sender<bool>,
-    handle: tokio::task::JoinHandle<u64>,
+impl ProcessGroupProbe for ProcFsProcessGroupProbe {
+    fn sample(&self, pgids: &[u32]) -> Vec<(u32, u64)> {
+        sample_process_groups_memory_kb(pgids)
+    }
+
+    fn group_has_members(&self, pgid: u32) -> bool {
+        process_group_has_members(pgid)
+    }
+}
+
+/// The process-wide sampler used for actions run by this worker.
+#[cfg(target_os = "linux")]
+static PROCESS_GROUP_MEMORY_SAMPLER: std::sync::LazyLock<ProcessGroupMemorySampler> =
+    std::sync::LazyLock::new(|| {
+        ProcessGroupMemorySampler::new(
+            Arc::new(ProcFsProcessGroupProbe),
+            RESOURCE_USAGE_SAMPLE_INTERVAL,
+            RESOURCE_USAGE_PROMPT_SCAN_SPACING,
+        )
+    });
+
+/// Samples the peak resident memory of running actions' process groups.
+///
+/// One sampler serves every running action. A single background task scans
+/// all processes once per tick on a blocking thread and attributes each
+/// process to its process group, so sampling costs one pass over the host's
+/// processes per tick no matter how many actions are running, and the async
+/// runtime threads never block on procfs. The task starts when the first group
+/// registers and exits when none remain.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct ProcessGroupMemorySampler {
+    shared: Arc<SamplerShared>,
 }
 
 #[cfg(target_os = "linux")]
-fn start_action_resource_usage_sampler(pgid: u32) -> ActionResourceUsageSampler {
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let handle = background_spawn!(
-        "action_resource_usage_sampler",
-        sample_action_peak_memory_kb(pgid, stop_rx)
-    );
-    ActionResourceUsageSampler { stop_tx, handle }
+struct SamplerShared {
+    probe: Arc<dyn ProcessGroupProbe>,
+    interval: Duration,
+    prompt_spacing: Duration,
+    state: Mutex<SamplerState>,
+    wake: Notify,
+    scan_count: AtomicU64,
 }
 
 #[cfg(target_os = "linux")]
-async fn finish_action_resource_usage_sampler(sampler: ActionResourceUsageSampler) -> Option<u64> {
-    let _ = sampler.stop_tx.send(true);
-    sampler.handle.await.ok()
+#[derive(Default)]
+struct SamplerState {
+    groups: HashMap<u64, SampledGroup>,
+    next_registration_id: u64,
+    scans_started: u64,
+    prompt_scan_requested: bool,
+    driver_running: bool,
 }
 
 #[cfg(target_os = "linux")]
-async fn sample_action_peak_memory_kb(pgid: u32, mut stop_rx: watch::Receiver<bool>) -> u64 {
-    let mut peak_memory_kb = 0;
-    loop {
-        if let Some(memory_kb) = sample_process_group_memory_kb(pgid) {
-            peak_memory_kb = peak_memory_kb.max(memory_kb);
-        } else if !Path::new(&format!("/proc/{pgid}")).exists() {
-            // The group leader has been reaped and no member process remains,
-            // so the action is finished.
-            break;
-        }
+struct SampledGroup {
+    pgid: u32,
+    peak_memory_kb: u64,
+    /// Set when the action finished while its group still had members. The
+    /// sender receives the peak once a scan numbered at least the stored value
+    /// (that is, one that started after the request) has completed.
+    final_sample: Option<(u64, oneshot::Sender<u64>)>,
+}
 
-        if *stop_rx.borrow() {
-            break;
-        }
+#[cfg(target_os = "linux")]
+impl Debug for ProcessGroupMemorySampler {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProcessGroupMemorySampler")
+            .field("interval", &self.shared.interval)
+            .field("prompt_spacing", &self.shared.prompt_spacing)
+            .field("scan_count", &self.scan_count())
+            .finish_non_exhaustive()
+    }
+}
 
-        tokio::select! {
-            changed = stop_rx.changed() => {
-                if changed.is_ok() && *stop_rx.borrow() {
-                    if let Some(memory_kb) = sample_process_group_memory_kb(pgid) {
-                        peak_memory_kb = peak_memory_kb.max(memory_kb);
-                    }
-                    break;
-                }
-            }
-            () = tokio::time::sleep(RESOURCE_USAGE_SAMPLE_INTERVAL) => {}
+#[cfg(target_os = "linux")]
+impl ProcessGroupMemorySampler {
+    /// Creates a sampler that scans every `interval` while any group is
+    /// registered, and no sooner than `prompt_spacing` after the previous scan
+    /// when a group registers or finishes.
+    pub fn new(
+        probe: Arc<dyn ProcessGroupProbe>,
+        interval: Duration,
+        prompt_spacing: Duration,
+    ) -> Self {
+        Self {
+            shared: Arc::new(SamplerShared {
+                probe,
+                interval,
+                prompt_spacing,
+                state: Mutex::new(SamplerState::default()),
+                wake: Notify::new(),
+                scan_count: AtomicU64::new(0),
+            }),
         }
     }
-    peak_memory_kb
+
+    /// Starts sampling the process group `pgid`. Must be called from within a
+    /// Tokio runtime.
+    pub fn register(&self, pgid: u32) -> ProcessGroupMemoryRegistration {
+        let (id, start_driver) = {
+            let mut state = self.shared.state.lock();
+            let id = state.next_registration_id;
+            state.next_registration_id += 1;
+            state.groups.insert(
+                id,
+                SampledGroup {
+                    pgid,
+                    peak_memory_kb: 0,
+                    final_sample: None,
+                },
+            );
+            state.prompt_scan_requested = true;
+            let start_driver = !state.driver_running;
+            state.driver_running = true;
+            (id, start_driver)
+        };
+        if start_driver {
+            drop(background_spawn!(
+                "process_group_memory_sampler",
+                run_process_group_memory_sampler(self.shared.clone())
+            ));
+        } else {
+            self.shared.wake.notify_one();
+        }
+        ProcessGroupMemoryRegistration {
+            shared: self.shared.clone(),
+            id,
+        }
+    }
+
+    /// Number of completed scans since the sampler was created.
+    pub fn scan_count(&self) -> u64 {
+        self.shared.scan_count.load(Ordering::Acquire)
+    }
+
+    /// Whether the background scanning task is currently running.
+    pub fn is_running(&self) -> bool {
+        self.shared.state.lock().driver_running
+    }
 }
 
-/// Sums the resident memory of every process in the action's process group.
+/// A process group registered with a [`ProcessGroupMemorySampler`]. Dropping
+/// it stops sampling the group; [`Self::finish`] also returns the peak.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub struct ProcessGroupMemoryRegistration {
+    shared: Arc<SamplerShared>,
+    id: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Debug for ProcessGroupMemoryRegistration {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProcessGroupMemoryRegistration")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ProcessGroupMemoryRegistration {
+    /// Stops sampling and returns the peak resident memory, in KiB, observed
+    /// for the group, or zero when no scan saw a member. If the group still
+    /// has members (processes that outlived the group leader), first waits,
+    /// for a bounded time, for one more scan so they are included.
+    pub async fn finish(self) -> u64 {
+        let Some(pgid) = self
+            .shared
+            .state
+            .lock()
+            .groups
+            .get(&self.id)
+            .map(|group| group.pgid)
+        else {
+            return 0;
+        };
+        // Probe without holding the sampler lock.
+        let has_members = self.shared.probe.group_has_members(pgid);
+        let mut receiver = {
+            let mut state = self.shared.state.lock();
+            let next_scan = state.scans_started + 1;
+            let driver_running = state.driver_running;
+            let Some(group) = state.groups.get_mut(&self.id) else {
+                return 0;
+            };
+            if !driver_running || !has_members {
+                return group.peak_memory_kb;
+            }
+            let (sender, receiver) = oneshot::channel();
+            group.final_sample = Some((next_scan, sender));
+            state.prompt_scan_requested = true;
+            receiver
+        };
+        self.shared.wake.notify_one();
+        if let Ok(Ok(peak_memory_kb)) =
+            tokio::time::timeout(RESOURCE_USAGE_FINAL_SAMPLE_TIMEOUT, &mut receiver).await
+        {
+            return peak_memory_kb;
+        }
+        let peak_memory_kb = self
+            .shared
+            .state
+            .lock()
+            .groups
+            .get(&self.id)
+            .map(|group| group.peak_memory_kb);
+        // The sampler removes the group and sends its peak under the same
+        // lock, so a missing group means the value is already in the channel,
+        // even if the timeout fired first.
+        peak_memory_kb.unwrap_or_else(|| receiver.try_recv().unwrap_or(0))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProcessGroupMemoryRegistration {
+    fn drop(&mut self) {
+        let removed = self.shared.state.lock().groups.remove(&self.id);
+        if removed.is_some() {
+            // Let the sampler notice promptly if this was the last group.
+            self.shared.wake.notify_one();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_action_resource_usage_sampler(pgid: u32) -> ProcessGroupMemoryRegistration {
+    PROCESS_GROUP_MEMORY_SAMPLER.register(pgid)
+}
+
+#[cfg(target_os = "linux")]
+async fn run_process_group_memory_sampler(shared: Arc<SamplerShared>) {
+    // If this future is dropped without exiting normally (for example when its
+    // runtime shuts down), mark the sampler stopped so the next registration
+    // starts a new task, and release actions waiting for a final sample.
+    let running = guard(shared.clone(), |shared| {
+        let mut state = shared.state.lock();
+        state.driver_running = false;
+        for group in state.groups.values_mut() {
+            group.final_sample = None;
+        }
+    });
+    let mut last_scan_end: Option<Instant> = None;
+    loop {
+        let due = {
+            let mut state = shared.state.lock();
+            if state.groups.is_empty() {
+                state.driver_running = false;
+                drop(state);
+                drop(ScopeGuard::into_inner(running));
+                return;
+            }
+            let spacing = if state.prompt_scan_requested {
+                shared.prompt_spacing
+            } else {
+                shared.interval
+            };
+            last_scan_end.map(|end| end + spacing)
+        };
+        if let Some(due) = due
+            && Instant::now() < due
+        {
+            tokio::select! {
+                () = tokio::time::sleep_until(due) => {}
+                () = shared.wake.notified() => {}
+            }
+            continue;
+        }
+
+        let (scan, pgids) = {
+            let mut state = shared.state.lock();
+            state.prompt_scan_requested = false;
+            state.scans_started += 1;
+            let mut pgids: Vec<u32> = state.groups.values().map(|group| group.pgid).collect();
+            pgids.sort_unstable();
+            pgids.dedup();
+            (state.scans_started, pgids)
+        };
+        let probe = shared.probe.clone();
+        let totals: HashMap<u32, u64> = match spawn_blocking!(
+            "process_group_memory_scan",
+            move || probe.sample(&pgids)
+        )
+        .await
+        {
+            Ok(totals) => totals.into_iter().collect(),
+            Err(err) => {
+                warn!(?err, "Process group memory scan failed");
+                HashMap::new()
+            }
+        };
+        shared.scan_count.fetch_add(1, Ordering::AcqRel);
+        last_scan_end = Some(Instant::now());
+
+        let mut state = shared.state.lock();
+        let mut finished = Vec::new();
+        for (id, group) in &mut state.groups {
+            if let Some(memory_kb) = totals.get(&group.pgid) {
+                group.peak_memory_kb = group.peak_memory_kb.max(*memory_kb);
+            }
+            if group
+                .final_sample
+                .as_ref()
+                .is_some_and(|(min_scan, _)| *min_scan <= scan)
+            {
+                finished.push(*id);
+            }
+        }
+        for id in finished {
+            if let Some(SampledGroup {
+                peak_memory_kb,
+                final_sample: Some((_, sender)),
+                ..
+            }) = state.groups.remove(&id)
+            {
+                let _ = sender.send(peak_memory_kb);
+            }
+        }
+    }
+}
+
+/// Sums the resident memory of every process in each of the requested process
+/// groups, reading every process's `/proc/<pid>/stat` once.
 ///
 /// The action is spawned as its own process-group leader (see
-/// `command_builder.process_group(0)` in `inner_execute`), so `pgid` equals
-/// the spawned child's pid and every descendant inherits it. Sampling by
-/// process group — rather than walking the parent/child tree from the spawned
-/// pid — is required because an intermediate shell frequently exits and
+/// `command_builder.process_group(0)` in `inner_execute`), so its `pgid`
+/// equals the spawned child's pid and every descendant inherits it. Sampling
+/// by process group, rather than walking the parent/child tree from the
+/// spawned pid, is required because an intermediate shell frequently exits and
 /// reparents the real workload to the worker (PID 1); the tree walk then sees
 /// only a childless zombie and reports zero. Process-group membership is
 /// inherited and survives reparenting, and excludes the worker's own group.
-/// Returns `None` when no member process can be read (the group is empty).
+/// Groups with no readable member are omitted from the result.
 #[cfg(target_os = "linux")]
-fn sample_process_group_memory_kb(pgid: u32) -> Option<u64> {
+fn sample_process_groups_memory_kb(pgids: &[u32]) -> Vec<(u32, u64)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return None;
+        return Vec::new();
     };
 
-    let mut total_kb = 0;
-    let mut found_any_process = false;
+    let mut totals: HashMap<u32, Option<u64>> = pgids.iter().map(|pgid| (*pgid, None)).collect();
+    let mut path = String::with_capacity(32);
+    let mut stat = [0u8; PROC_STAT_READ_BYTES];
     for entry in entries.flatten() {
-        let Ok(member_pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+        let Some(member_pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
             continue;
         };
-        if read_process_pgid(member_pid) != Some(pgid) {
+        let Some(pgid) = read_process_pgid(member_pid, &mut path, &mut stat) else {
             continue;
-        }
+        };
+        let Some(total_kb) = totals.get_mut(&pgid) else {
+            continue;
+        };
         if let Some(memory_kb) = read_process_rss_kb(member_pid) {
-            total_kb += memory_kb;
-            found_any_process = true;
+            *total_kb = Some(total_kb.unwrap_or(0) + memory_kb);
         }
     }
 
-    found_any_process.then_some(total_kb)
+    totals
+        .into_iter()
+        .filter_map(|(pgid, total_kb)| total_kb.map(|total_kb| (pgid, total_kb)))
+        .collect()
+}
+
+/// Returns whether any process is in the process group `pgid`, using
+/// `kill(-pgid, 0)`, which delivers nothing and only checks for existence.
+#[cfg(target_os = "linux")]
+fn process_group_has_members(pgid: u32) -> bool {
+    // pgid 0 would name our own group and 1 would turn `-pgid` into "every
+    // process"; neither is an action's group.
+    let Ok(pgid) = libc::pid_t::try_from(pgid) else {
+        return false;
+    };
+    if pgid <= 1 {
+        return false;
+    }
+    // SAFETY: signal 0 is never delivered; the kernel only checks that a
+    // process in the group exists and that we may signal it.
+    if unsafe { libc::kill(-pgid, 0) } == 0 {
+        return true;
+    }
+    // EPERM still means a member exists.
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 #[cfg(target_os = "linux")]
@@ -199,10 +554,24 @@ fn read_process_rss_kb(pid: u32) -> Option<u64> {
     })
 }
 
-/// Reads a process's group id (`pgrp`) from `/proc/<pid>/stat`.
+/// Reads a process's group id (`pgrp`) from `/proc/<pid>/stat` with a single
+/// read into `stat`, reusing `path` to avoid an allocation per process.
 #[cfg(target_os = "linux")]
-fn read_process_pgid(pid: u32) -> Option<u32> {
-    parse_pgid_from_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+fn read_process_pgid(
+    pid: u32,
+    path: &mut String,
+    stat: &mut [u8; PROC_STAT_READ_BYTES],
+) -> Option<u32> {
+    use core::fmt::Write as _;
+    use std::io::Read as _;
+
+    path.clear();
+    write!(path, "/proc/{pid}/stat").ok()?;
+    let mut file = std::fs::File::open(path.as_str()).ok()?;
+    // procfs produces the whole stat line on the first read, up to the buffer
+    // size, so one read is enough for the leading fields.
+    let len = file.read(stat).ok()?;
+    parse_pgid_from_stat_bytes(&stat[..len])
 }
 
 /// Parses the process group id (`pgrp`, field 5) from the contents of a
@@ -213,7 +582,15 @@ fn read_process_pgid(pid: u32) -> Option<u32> {
 /// line is malformed.
 #[cfg(target_os = "linux")]
 pub fn parse_pgid_from_stat(stat: &str) -> Option<u32> {
-    let after_comm = stat.rsplit_once(')')?.1;
+    parse_pgid_from_stat_bytes(stat.as_bytes())
+}
+
+/// Byte-level [`parse_pgid_from_stat`]: `comm` is not guaranteed to be UTF-8,
+/// so only the numeric fields after it are decoded.
+#[cfg(target_os = "linux")]
+fn parse_pgid_from_stat_bytes(stat: &[u8]) -> Option<u32> {
+    let comm_end = stat.iter().rposition(|byte| *byte == b')')?;
+    let after_comm = core::str::from_utf8(&stat[comm_end + 1..]).ok()?;
     // Fields after the final ')': state(0) ppid(1) pgrp(2) ...
     after_comm.split_whitespace().nth(2)?.parse().ok()
 }
@@ -2092,16 +2469,15 @@ impl RunningActionImpl {
 
                     #[cfg(target_os = "linux")]
                     let resource_usage = match maybe_resource_usage_sampler.take() {
-                        Some(sampler) => finish_action_resource_usage_sampler(sampler)
-                            .await
-                            .and_then(|peak_memory_kb| {
-                                (peak_memory_kb > 0).then_some(ActionResourceUsage {
-                                    peak_memory_kb,
-                                    sampled: true,
-                                    operation_id: String::new(),
-                                    worker_id: String::new(),
-                                })
-                            }),
+                        Some(sampler) => {
+                            let peak_memory_kb = sampler.finish().await;
+                            (peak_memory_kb > 0).then_some(ActionResourceUsage {
+                                peak_memory_kb,
+                                sampled: true,
+                                operation_id: String::new(),
+                                worker_id: String::new(),
+                            })
+                        }
                         None => None,
                     };
                     #[cfg(not(target_os = "linux"))]
