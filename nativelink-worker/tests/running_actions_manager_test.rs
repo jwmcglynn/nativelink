@@ -4963,4 +4963,255 @@ done
         assert_eq!(parse_pgid_from_stat("123 (only) S"), None); // too few fields
         assert_eq!(parse_pgid_from_stat(""), None);
     }
+
+    /// Fake probe that counts scans and records how many groups each scan
+    /// served. Each scan reports `pgid * 10 + scan number` KiB per group.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Default)]
+    struct CountingProcessGroupProbe {
+        scans: AtomicU64,
+        groups_per_scan: Mutex<Vec<usize>>,
+        has_members: AtomicBool,
+        sample_delay_ms: AtomicU64,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl nativelink_worker::running_actions_manager::ProcessGroupProbe for CountingProcessGroupProbe {
+        fn sample(&self, pgids: &[u32]) -> Vec<(u32, u64)> {
+            let delay_ms = self.sample_delay_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                // Called on a blocking thread, as the real probe is.
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            let scan = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
+            self.groups_per_scan.lock().unwrap().push(pgids.len());
+            pgids
+                .iter()
+                .map(|pgid| (*pgid, u64::from(*pgid) * 10 + scan))
+                .collect()
+        }
+
+        fn group_has_members(&self, _pgid: u32) -> bool {
+            self.has_members.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Waits, in steps of `step`, until `probe` has completed at least
+    /// `scans` scans. Fails after `max_steps` steps.
+    #[cfg(target_os = "linux")]
+    async fn wait_for_scans(
+        probe: &CountingProcessGroupProbe,
+        scans: u64,
+        step: Duration,
+        max_steps: u32,
+    ) -> Result<(), Error> {
+        for _ in 0..max_steps {
+            if probe.scans.load(Ordering::SeqCst) >= scans {
+                return Ok(());
+            }
+            tokio::time::sleep(step).await;
+        }
+        Err(make_input_err!(
+            "expected {scans} scans, saw {}",
+            probe.scans.load(Ordering::SeqCst)
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn process_group_memory_sampler_serves_all_groups_with_one_scan_per_tick()
+    -> Result<(), Error> {
+        use nativelink_worker::running_actions_manager::ProcessGroupMemorySampler;
+        const GROUPS: u32 = 8;
+        const INTERVAL: Duration = Duration::from_millis(50);
+        const WINDOW: Duration = Duration::from_millis(500);
+
+        let probe = Arc::new(CountingProcessGroupProbe::default());
+        let sampler =
+            ProcessGroupMemorySampler::new(probe.clone(), INTERVAL, Duration::from_millis(10));
+        let registrations: Vec<_> = (0..GROUPS).map(|i| sampler.register(1000 + i)).collect();
+
+        // Let the registrations be picked up, then measure a fixed window.
+        wait_for_scans(&probe, 1, Duration::from_millis(10), 200).await?;
+        let scans_before = probe.scans.load(Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        tokio::time::sleep(WINDOW).await;
+        let elapsed = start.elapsed();
+        let scans_in_window = probe.scans.load(Ordering::SeqCst) - scans_before;
+
+        // One scan per tick for all groups together. A sampler that scanned
+        // once per registered group would make GROUPS times as many scans.
+        let max_scans = u64::try_from(elapsed.as_millis() / INTERVAL.as_millis()).unwrap() + 2;
+        assert!(
+            (2..=max_scans).contains(&scans_in_window),
+            "expected 2..={max_scans} scans in {elapsed:?}, saw {scans_in_window}"
+        );
+        // The sampler counts a scan when it completes and the probe when it
+        // starts, so at most one scan may be in flight between the two reads.
+        let completed_scans = sampler.scan_count();
+        let started_scans = probe.scans.load(Ordering::SeqCst);
+        assert!(
+            (completed_scans..=completed_scans + 1).contains(&started_scans),
+            "sampler counted {completed_scans} scans, probe saw {started_scans}"
+        );
+        // Every scan after registration served every group at once.
+        let groups_per_scan = probe.groups_per_scan.lock().unwrap().clone();
+        assert!(
+            groups_per_scan
+                .iter()
+                .all(|groups| *groups == usize::try_from(GROUPS).unwrap()),
+            "each scan should cover all {GROUPS} groups: {groups_per_scan:?}"
+        );
+
+        // The groups are gone, so finishing returns the peak at once.
+        for (i, registration) in (0..GROUPS).zip(registrations) {
+            let peak_memory_kb = registration.finish().await;
+            assert!(
+                peak_memory_kb > u64::from(1000 + i) * 10,
+                "group {i} peak {peak_memory_kb}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn process_group_memory_sampler_stops_scanning_when_unregistered() -> Result<(), Error> {
+        use nativelink_worker::running_actions_manager::ProcessGroupMemorySampler;
+        const INTERVAL: Duration = Duration::from_millis(20);
+
+        let probe = Arc::new(CountingProcessGroupProbe::default());
+        let sampler =
+            ProcessGroupMemorySampler::new(probe.clone(), INTERVAL, Duration::from_millis(5));
+        assert!(
+            !sampler.is_running(),
+            "no task before the first registration"
+        );
+
+        let registration = sampler.register(4242);
+        wait_for_scans(&probe, 2, INTERVAL, 100).await?;
+        assert!(sampler.is_running());
+
+        drop(registration);
+        for _ in 0..100 {
+            if !sampler.is_running() {
+                break;
+            }
+            tokio::time::sleep(INTERVAL).await;
+        }
+        assert!(!sampler.is_running(), "sampler should idle with no groups");
+        let scans = probe.scans.load(Ordering::SeqCst);
+        tokio::time::sleep(INTERVAL * 10).await;
+        assert_eq!(
+            probe.scans.load(Ordering::SeqCst),
+            scans,
+            "no scans while idle"
+        );
+
+        // A new registration starts scanning again.
+        let registration = sampler.register(4243);
+        wait_for_scans(&probe, scans + 1, INTERVAL, 100).await?;
+        drop(registration);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn process_group_memory_sampler_takes_final_sample_when_group_outlives_leader()
+    -> Result<(), Error> {
+        use nativelink_worker::running_actions_manager::ProcessGroupMemorySampler;
+        // A long interval leaves only the prompt scans: one at registration
+        // and the final one at finish.
+        let probe = Arc::new(CountingProcessGroupProbe::default());
+        probe.has_members.store(true, Ordering::SeqCst);
+        let sampler = ProcessGroupMemorySampler::new(
+            probe.clone(),
+            Duration::from_secs(60),
+            Duration::from_millis(10),
+        );
+
+        let registration = sampler.register(77);
+        wait_for_scans(&probe, 1, Duration::from_millis(10), 200).await?;
+        let scans_before = probe.scans.load(Ordering::SeqCst);
+
+        let peak_memory_kb = tokio::time::timeout(Duration::from_secs(5), registration.finish())
+            .await
+            .map_err(|_| make_input_err!("finish did not return"))?;
+        let scans_after = probe.scans.load(Ordering::SeqCst);
+        assert_eq!(scans_after, scans_before + 1, "finish takes one more scan");
+        assert_eq!(
+            peak_memory_kb,
+            770 + scans_after,
+            "peak includes the final scan"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn process_group_memory_sampler_reports_peak_for_short_lived_process_group()
+    -> Result<(), Error> {
+        use nativelink_worker::running_actions_manager::{
+            ProcFsProcessGroupProbe, ProcessGroupMemorySampler,
+        };
+        let sampler = ProcessGroupMemorySampler::new(
+            Arc::new(ProcFsProcessGroupProbe),
+            Duration::from_millis(100),
+            Duration::from_millis(10),
+        );
+
+        // The group leader exits at once and leaves a short-lived background
+        // member behind, as when a wrapper shell exits after starting the
+        // real workload, which is then reparented away from the leader.
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 3 & exit 0"])
+            .process_group(0)
+            .spawn()
+            .err_tip(|| "spawning sh")?;
+        let pgid = child.id().err_tip(|| "child pid")?;
+        let registration = sampler.register(pgid);
+        let status = child.wait().await.err_tip(|| "waiting for sh")?;
+        assert!(status.success());
+
+        let peak_memory_kb = registration.finish().await;
+
+        // Do not leave the background member running after the test.
+        let group = libc::pid_t::try_from(pgid).unwrap();
+        assert!(group > 1);
+        // SAFETY: `group` is the process group this test created, and it is
+        // neither our own group (0) nor "every process" (-1).
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+
+        assert!(
+            peak_memory_kb > 0,
+            "expected a nonzero peak for process group {pgid}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn process_group_memory_sampler_final_sample_timeout_returns_peak_so_far()
+    -> Result<(), Error> {
+        use nativelink_worker::running_actions_manager::ProcessGroupMemorySampler;
+        let probe = Arc::new(CountingProcessGroupProbe::default());
+        probe.has_members.store(true, Ordering::SeqCst);
+        let sampler = ProcessGroupMemorySampler::new(
+            probe.clone(),
+            Duration::from_secs(60),
+            Duration::from_millis(10),
+        );
+
+        let registration = sampler.register(77);
+        wait_for_scans(&probe, 1, Duration::from_millis(10), 200).await?;
+        // Make the final scan outlast the 2 s final-sample bound.
+        probe.sample_delay_ms.store(3000, Ordering::SeqCst);
+
+        let peak_memory_kb = tokio::time::timeout(Duration::from_secs(10), registration.finish())
+            .await
+            .map_err(|_| make_input_err!("finish did not return"))?;
+        assert_eq!(peak_memory_kb, 771, "peak from the scan before the timeout");
+        assert_eq!(sampler.final_sample_timeouts(), 1);
+        Ok(())
+    }
 }
