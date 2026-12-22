@@ -217,3 +217,51 @@ async fn test_endpoint_from_missing_authority() -> Result<(), Error> {
     ));
     Ok(())
 }
+
+const STDIN_KEY_CHILD: &str = "NATIVELINK_TEST_STDIN_KEY_CERT";
+
+/// A client key handed over on standard input serves every connection the
+/// process makes, though a pipe can only be read once. It runs in a process of
+/// its own, which has a standard input of its own.
+#[cfg(unix)]
+#[test]
+fn client_key_from_stdin_is_kept_for_reconnects() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let cert = NamedTempFile::new().unwrap();
+    std::fs::write(cert.path(), "certificate").unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "stdin_key_child", "--ignored"])
+        .env(STDIN_KEY_CHILD, cert.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"key").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}
+
+#[test]
+#[ignore = "started by client_key_from_stdin_is_kept_for_reconnects"]
+fn stdin_key_child() {
+    let Ok(cert) = std::env::var(STDIN_KEY_CHILD) else {
+        return;
+    };
+    let load = || {
+        let config = load_client_config(&Some(ClientTlsConfig {
+            use_native_roots: Some(true),
+            ca_file: None,
+            cert_file: Some(cert.clone()),
+            key_file: Some("/dev/stdin".to_string()),
+        }));
+        format!("{:?}", config.unwrap())
+    };
+    let first = load();
+    assert_eq!(first, load(), "the second connection uses the same key");
+}

@@ -13,11 +13,43 @@
 // limitations under the License.
 
 use core::time::Duration;
+use std::io::Read;
+use std::sync::OnceLock;
 
 use nativelink_config::stores::{ClientTlsConfig, GrpcEndpoint};
 use nativelink_error::{Code, Error, make_err, make_input_err};
 use tonic::transport::Uri;
 use tracing::{info, warn};
+
+/// Reads the client key at `path`.
+///
+/// `/dev/stdin` lets whoever starts this process hand it the key through a
+/// pipe, so that the process needs no access to a file with the key. A pipe
+/// can only be read once, so that key is kept for later connections.
+fn read_client_key(path: &str) -> Result<String, Error> {
+    static STDIN_KEY: OnceLock<Result<String, Error>> = OnceLock::new();
+    if path != "/dev/stdin" {
+        return Ok(std::fs::read_to_string(path)?);
+    }
+    STDIN_KEY
+        .get_or_init(|| read_piped_key(std::io::stdin().lock()))
+        .clone()
+}
+
+/// Reads a key that is expected to end soon, and gives up on one that does
+/// not. The error says nothing about what was read.
+fn read_piped_key(reader: impl Read) -> Result<String, Error> {
+    const MAX_KEY_BYTES: u64 = 16 * 1024;
+    let mut key = String::new();
+    let read = reader.take(MAX_KEY_BYTES + 1).read_to_string(&mut key);
+    if read.is_err() || key.is_empty() || key.len() as u64 > MAX_KEY_BYTES {
+        return Err(make_err!(
+            Code::InvalidArgument,
+            "Standard input does not hold a client key of at most {MAX_KEY_BYTES} bytes"
+        ));
+    }
+    Ok(key)
+}
 
 pub fn load_client_config(
     config: &Option<ClientTlsConfig>,
@@ -52,7 +84,7 @@ pub fn load_client_config(
         };
         read_config.identity(tonic::transport::Identity::from_pem(
             std::fs::read_to_string(client_certificate)?,
-            std::fs::read_to_string(client_key)?,
+            read_client_key(client_key)?,
         ))
     } else {
         if config.key_file.is_some() {
@@ -168,4 +200,25 @@ pub fn endpoint(endpoint_config: &GrpcEndpoint) -> Result<tonic::transport::Endp
     }
 
     Ok(endpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piped_key_is_bounded() {
+        assert_eq!(read_piped_key(&b"a key"[..]).unwrap(), "a key");
+        let longest = "a".repeat(16 * 1024);
+        assert_eq!(read_piped_key(longest.as_bytes()).unwrap(), longest);
+        let too_long = longest + "a";
+        for refused in [&b""[..], too_long.as_bytes(), &[0xff, 0xfe]] {
+            let err = read_piped_key(refused).unwrap_err();
+            assert_eq!(err.code, Code::InvalidArgument);
+        }
+        assert!(
+            read_piped_key(std::io::repeat(b'a')).is_err(),
+            "a stream without an end must not be read forever"
+        );
+    }
 }
