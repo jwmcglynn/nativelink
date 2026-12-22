@@ -4621,9 +4621,30 @@ impl RunningActionImpl {
         #[cfg(target_family = "unix")]
         command_builder.process_group(0);
 
-        let mut child_process = command_builder
-            .spawn()
-            .err_tip(|| format!("Could not execute command {args:?}"))?;
+        let spawn_result = command_builder.spawn();
+        // glibc's execvp(), used after fork(), runs an executable text file
+        // that has no `#!` line with /bin/sh. posix_spawnp(), used when no
+        // hook is installed, fails with ENOEXEC instead, so start such a
+        // program the fork() way.
+        #[cfg(target_os = "linux")]
+        let spawn_result = match spawn_result {
+            Err(err)
+                if err.raw_os_error() == Some(libc::ENOEXEC)
+                    && matches!(
+                        self.running_actions_manager.use_namespaces,
+                        UseNamespaces::No
+                    ) =>
+            {
+                // SAFETY: The hook does nothing, it only selects fork().
+                unsafe {
+                    command_builder.pre_exec(|| Ok(()));
+                }
+                command_builder.spawn()
+            }
+            spawn_result => spawn_result,
+        };
+        let mut child_process =
+            spawn_result.err_tip(|| format!("Could not execute command {args:?}"))?;
         // Ours until the wait below collects it; the reaper leaves it alone.
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
         let stdout_reader = child_process

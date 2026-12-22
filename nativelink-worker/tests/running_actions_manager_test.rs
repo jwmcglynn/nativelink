@@ -14116,6 +14116,22 @@ done
         Ok(())
     }
 
+    /// glibc runs a text file with no interpreter line through `/bin/sh` when
+    /// it is started with `execvp()`, but not with `posix_spawnp()`.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[nativelink_test]
+    async fn action_without_interpreter_line_runs() -> Result<(), Box<dyn core::error::Error>> {
+        let (exit_code, stdout, stderr) = run_script_without_namespaces(
+            "echo \"$1\"\n",
+            &[],
+            make_temp_path("root_action_directory"),
+        )
+        .await?;
+        assert_eq!(exit_code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "an argument\n");
+        Ok(())
+    }
+
     /// A timeout and a kill by the scheduler end every process of an action
     /// that was started without namespaces, where no PID namespace does it.
     #[cfg(target_family = "unix")]
