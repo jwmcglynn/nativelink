@@ -16,7 +16,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::cell::RefCell;
 use std::collections::HashMap;
-#[cfg(target_family = "unix")]
 use std::env;
 use std::ffi::OsString;
 use std::io::Write;
@@ -2879,5 +2878,103 @@ async fn worker_start_action_records_lifecycle_spans() -> Result<(), Error> {
         );
     }
 
+    Ok(())
+}
+
+#[nativelink_test]
+async fn registration_record_holds_the_latest_worker_id() -> Result<(), Error> {
+    use nativelink_worker::local_worker::write_registration_record;
+
+    let directory = tempfile::TempDir::new()?;
+    for worker_id in ["first-id", "second"] {
+        write_registration_record(directory.path(), "worker-1", worker_id).await?;
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("worker-1"))?,
+            worker_id
+        );
+    }
+    let names: Vec<_> = std::fs::read_dir(directory.path())?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(names, ["worker-1"], "nothing else is left behind");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(directory.path().join("worker-1"))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644, "other users may read the id");
+    }
+    for name in ["", "../worker", "a/b", "worker.next"] {
+        let err = write_registration_record(directory.path(), name, "id")
+            .await
+            .expect_err(name);
+        assert_eq!(err.code, Code::InvalidArgument, "{name}");
+    }
+    Ok(())
+}
+
+const REGISTRATION_CHILD: &str = "NATIVELINK_REGISTRATION_DIR";
+
+/// Each registration replaces the record, before the worker takes work. It
+/// runs in a process of its own because an environment variable names the
+/// directory.
+#[test]
+fn worker_records_each_registration() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let output = std::process::Command::new(env::current_exe().unwrap())
+        .args(["--exact", "registration_child", "--ignored"])
+        .env(REGISTRATION_CHILD, directory.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}
+
+#[nativelink_test]
+#[ignore = "started by worker_records_each_registration"]
+async fn registration_child() -> Result<(), Error> {
+    let Some(directory) = env::var_os(REGISTRATION_CHILD) else {
+        return Ok(());
+    };
+    let mut test_context = setup_local_worker_with_config(LocalWorkerConfig {
+        name: "worker-1".to_string(),
+        ..Default::default()
+    })
+    .await;
+    let mut tx_stream = test_context.maybe_tx_stream.take().unwrap();
+    let mut streaming_response = test_context.maybe_streaming_response.take().unwrap();
+    test_context
+        .client
+        .expect_connect_worker(Ok(streaming_response))
+        .await;
+    for worker_id in ["first-id", "second-id"] {
+        tx_stream
+            .send(Frame::data(
+                encode_stream_proto(&UpdateForWorker {
+                    update: Some(Update::ConnectionResult(ConnectionResult {
+                        worker_id: worker_id.to_string(),
+                        ..Default::default()
+                    })),
+                })
+                .unwrap(),
+            ))
+            .await
+            .map_err(|e| make_input_err!("Could not send : {:?}", e))?;
+        // The worker reads the end of the stream only once it is registered.
+        drop(tx_stream);
+        (tx_stream, streaming_response) = setup_grpc_stream();
+        test_context
+            .client
+            .expect_connect_worker(Ok(streaming_response))
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&directory).join("worker-1"))?,
+            worker_id
+        );
+    }
     Ok(())
 }

@@ -20,6 +20,7 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -62,6 +63,43 @@ use crate::running_actions_manager::{
 };
 use crate::worker_api_client_wrapper::{WorkerApiClientTrait, WorkerApiClientWrapper};
 use crate::worker_utils::make_connect_worker_request;
+
+/// Names a directory in which each worker of this process keeps a file, named
+/// after the worker, with the id the scheduler gave it. The id is new at every
+/// registration, and an operator needs it to drain exactly this worker before
+/// a planned restart.
+const REGISTRATION_DIR_VARIABLE: &str = "NATIVELINK_REGISTRATION_DIR";
+
+/// Replaces the record of worker `name` in `directory` in one step, so that a
+/// reader sees either the old id or the new one.
+#[doc(hidden)]
+pub async fn write_registration_record(
+    directory: &Path,
+    name: &str,
+    worker_id: &str,
+) -> Result<(), Error> {
+    // The name becomes a file name.
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(make_input_err!(
+            "Worker name '{name}' must consist of letters, digits and '-' to have a registration record"
+        ));
+    }
+    let record = directory.join(name);
+    let next = directory.join(format!("{name}.next"));
+    let worker_id = worker_id.to_string();
+    spawn_blocking!("write_registration_record", move || {
+        std::fs::write(&next, worker_id)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&next, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+        std::fs::rename(&next, &record).err_tip(|| format!("Replacing {}", record.display()))
+    })
+    .await
+    .err_tip(|| "Registration record task failed")?
+}
 
 /// Amount of time to wait if we have actions in transit before we try to
 /// consider an error to have occurred.
@@ -1369,7 +1407,7 @@ pub async fn new_local_worker(
         // image, has nothing for actions to collide on, so the default is
         // off there instead of failing to start.
         let isolate_tmp = config.isolate_tmp.unwrap_or_else(|| {
-            let has_tmp = std::path::Path::new("/tmp").is_dir();
+            let has_tmp = Path::new("/tmp").is_dir();
             if mount_namespace_on && !has_tmp {
                 warn!("/tmp does not exist on this worker, so actions will not get a private /tmp");
             }
@@ -1827,6 +1865,15 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                     update_for_worker_stream,
                 ),
             };
+            if let Some(directory) = env::var_os(REGISTRATION_DIR_VARIABLE) {
+                write_registration_record(
+                    Path::new(&directory),
+                    &self.config.name,
+                    &inner.worker_id,
+                )
+                .await
+                .err_tip(|| format!("Writing to {REGISTRATION_DIR_VARIABLE}"))?;
+            }
             info!(
                 worker_id = %inner.worker_id,
                 "Worker registered with scheduler"
