@@ -3344,6 +3344,60 @@ impl CapturedOutput {
     }
 }
 
+/// The declared output that `stderr` says could not be written because of its
+/// permissions, if any. Compilers print the path as they were given it.
+///
+/// Only for macOS, where an `entrypoint` runs actions as another user. Where
+/// the action runs as the user of the worker, it can always write there, and
+/// such a message is the result of the action.
+#[cfg(target_os = "macos")]
+fn output_denied_permission<'a>(stderr: &str, declared_outputs: &'a [String]) -> Option<&'a str> {
+    let names = |line: &str, output: &str| {
+        // The whole path, not a part of a longer one.
+        line.match_indices(output).any(|(start, _)| {
+            line[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|before| "'\"/:( \t".contains(before))
+                && line[start + output.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|after| "'\":,) \t".contains(after))
+        })
+    };
+    stderr
+        .lines()
+        .filter(|line| line.contains("Permission denied"))
+        .find_map(|line| {
+            declared_outputs
+                .iter()
+                .find(|output| !output.is_empty() && names(line, output))
+        })
+        .map(String::as_str)
+}
+
+/// Adds write access for the group to `directory` and its parents up to
+/// `work_directory`, for actions that an `entrypoint` runs as another user of
+/// the worker's group.
+#[cfg(target_os = "macos")]
+async fn make_group_writable(directory: &Path, work_directory: &Path) -> Result<(), Error> {
+    for directory in directory
+        .ancestors()
+        .take_while(|directory| directory.starts_with(work_directory))
+    {
+        let metadata = fs::symlink_metadata(directory)
+            .await
+            .err_tip(|| format!("Reading the permissions of {}", directory.display()))?;
+        let mode = metadata.permissions().mode() & 0o7777;
+        if metadata.is_dir() && mode | 0o775 != mode {
+            fs::set_permissions(directory, Permissions::from_mode(mode | 0o775))
+                .await
+                .err_tip(|| format!("Making {} group writable", directory.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// The first `limit` bytes of captured output as text for a log line. The
 /// cut is by bytes, so one through a multibyte character becomes U+FFFD
 /// rather than a panic.
@@ -3958,8 +4012,16 @@ impl RunningActionImpl {
                 .await
                 .map_err(tag_missing_input)?
         };
+        #[cfg(target_os = "macos")]
+        make_group_writable(
+            Path::new(&self.work_directory),
+            Path::new(&self.work_directory),
+        )
+        .await?;
         {
             // Create all directories needed for our output paths. This is required by the bazel spec.
+            #[cfg(target_os = "macos")]
+            let work_directory = Path::new(&self.work_directory);
             let prepare_output_directories = |output_file| {
                 let full_output_path = if command.working_directory.is_empty() {
                     format!("{}/{}", self.work_directory, output_file)
@@ -3979,6 +4041,8 @@ impl RunningActionImpl {
                             full_parent_path.display()
                         )
                     })?;
+                    #[cfg(target_os = "macos")]
+                    make_group_writable(full_parent_path, work_directory).await?;
                     Result::<(), Error>::Ok(())
                 }
             };
@@ -4547,6 +4611,8 @@ impl RunningActionImpl {
             fs::create_dir_all(&tmp_directory)
                 .await
                 .err_tip(|| format!("Creating {tmp_directory} for TMPDIR"))?;
+            #[cfg(target_os = "macos")]
+            make_group_writable(Path::new(&tmp_directory), Path::new(&tmp_directory)).await?;
             command_builder.env("TMPDIR", &tmp_directory);
         }
 
@@ -5219,6 +5285,8 @@ impl RunningActionImpl {
             output_paths.append(&mut command_proto.output_files);
             output_paths.append(&mut command_proto.output_directories);
         }
+        #[cfg(target_os = "macos")]
+        let declared_outputs = output_paths.clone();
         let digest_uploaders = Arc::new(Mutex::new(HashMap::new()));
         let uploads = Arc::new(Semaphore::new(UPLOAD_CONCURRENCY));
         // When `max_upload_timeout` ends the upload; retries stop short of it.
@@ -5482,6 +5550,18 @@ impl RunningActionImpl {
                 command = ?command_proto.arguments,
                 "Command returned non-zero exit code",
             );
+            #[cfg(target_os = "macos")]
+            if let Some(output) = output_denied_permission(
+                &String::from_utf8_lossy(execution_result.stderr.head()),
+                &declared_outputs,
+            ) {
+                // The worker made the directory for it, so this says something
+                // about the worker and not about the action.
+                return Err(make_err!(
+                    Code::Internal,
+                    "The action was denied permission to write its declared output '{output}'; it can be retried"
+                ));
+            }
         }
 
         let stdout_digest_fut = self.metrics().upload_stdout.wrap(async {
@@ -7515,6 +7595,53 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn denied_declared_output_is_recognized() {
+        let declared = [
+            "bazel-out/cfg/bin/app/main.d".to_string(),
+            "bazel-out/cfg/bin/app/main.o".to_string(),
+        ];
+        let denied = |stderr| output_denied_permission(stderr, &declared);
+        assert_eq!(
+            denied(
+                "error: unable to open output file 'bazel-out/cfg/bin/app/main.o': \
+                 'Permission denied'\n1 error generated.\n"
+            ),
+            Some("bazel-out/cfg/bin/app/main.o")
+        );
+        for other in [
+            "",
+            "app/main.cc:10:5: error: undeclared identifier",
+            "fatal error: 'secret.h': Permission denied",
+            "open bazel-out/cfg/bin/app/main.o.tmp: Permission denied",
+            "bazel-out/cfg/bin/app/main.o: No such file\nsecret.h: Permission denied",
+        ] {
+            assert_eq!(denied(other), None, "{other}");
+        }
+        assert_eq!(
+            output_denied_permission("x: Permission denied", &[String::new()]),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn output_directories_are_group_writable_up_to_the_work_directory() -> Result<(), Error> {
+        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let base = tempfile::TempDir::new()?;
+        let work = base.path().join("work");
+        let leaf = work.join("bazel-out/cfg/bin");
+        std::fs::create_dir_all(&leaf)?;
+        let directories = [base.path(), &work, &work.join("bazel-out"), &leaf];
+        for directory in directories {
+            std::fs::set_permissions(directory, Permissions::from_mode(0o755))?;
+        }
+        make_group_writable(&leaf, &work).await?;
+        assert_eq!(directories.map(mode_of), [0o755, 0o775, 0o775, 0o775]);
+        Ok(())
+    }
 
     #[test]
     fn only_missing_digest_is_tagged_as_missing_input() {

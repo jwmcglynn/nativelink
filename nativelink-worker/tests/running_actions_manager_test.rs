@@ -14132,6 +14132,79 @@ done
         Ok(())
     }
 
+    /// An `entrypoint` may run the action as another user of the worker's
+    /// group. That user can write where the action is expected to.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn action_directories_are_group_writable() -> Result<(), Box<dyn core::error::Error>> {
+        let (exit_code, stdout, stderr) = run_script_without_namespaces(
+            "#!/bin/sh\n/usr/bin/stat -f %Lp .. . out out/deep \"$TMPDIR\"\n",
+            &["out/deep/main.o"],
+            make_temp_path("group_writable"),
+        )
+        .await?;
+        assert_eq!(exit_code, 0, "{stderr}");
+        assert_eq!(stdout, "775\n775\n775\n775\n775\n");
+        Ok(())
+    }
+
+    /// An action that reports that it may not write `out/main.o`.
+    #[cfg(target_family = "unix")]
+    const DENIED_OUTPUT_SCRIPT: &str = "#!/bin/sh\n\
+        echo \"error: unable to open output file 'out/main.o': 'Permission denied'\" >&2\n\
+        exit 7\n";
+
+    /// The worker makes the directories of the declared outputs, so an action
+    /// that may not write there has met a problem of this worker. As an error
+    /// of the worker the scheduler tries it again; as an exit code it would
+    /// fail the build.
+    #[cfg(target_os = "macos")]
+    #[nativelink_test]
+    async fn denied_declared_output_is_an_error_of_the_worker()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let err = run_script_without_namespaces(
+            DENIED_OUTPUT_SCRIPT,
+            &["out/main.o"],
+            make_temp_path("denied_output"),
+        )
+        .await
+        .expect_err("the action is to be tried again");
+        assert_eq!(
+            err.downcast::<Error>().map(|err| err.code).unwrap(),
+            Code::Internal
+        );
+        // The same message about a file that is no output is the action's own.
+        let (exit_code, _, stderr) = run_script_without_namespaces(
+            DENIED_OUTPUT_SCRIPT,
+            &["out/main.d"],
+            make_temp_path("denied_input"),
+        )
+        .await?;
+        assert_eq!(exit_code, 7);
+        assert!(stderr.contains("Permission denied"), "{stderr}");
+        Ok(())
+    }
+
+    /// Elsewhere actions run as the user of the worker, and what they report
+    /// is their result: the client gets the exit code and stderr, once.
+    #[cfg(all(target_family = "unix", not(target_os = "macos")))]
+    #[nativelink_test]
+    async fn denied_declared_output_is_the_result_of_the_action()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (exit_code, _, stderr) = run_script_without_namespaces(
+            DENIED_OUTPUT_SCRIPT,
+            &["out/main.o"],
+            make_temp_path("denied_output"),
+        )
+        .await?;
+        assert_eq!(exit_code, 7);
+        assert_eq!(
+            stderr,
+            "error: unable to open output file 'out/main.o': 'Permission denied'\n"
+        );
+        Ok(())
+    }
+
     /// A timeout and a kill by the scheduler end every process of an action
     /// that was started without namespaces, where no PID namespace does it.
     #[cfg(target_family = "unix")]
