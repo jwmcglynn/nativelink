@@ -19,13 +19,14 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use nativelink_config::cas_server::{ExecutionConfig, WithInstanceName};
+use nativelink_config::cas_server::{ExecutionConfig, PlatformRoute, WithInstanceName};
 use nativelink_config::stores::{MemorySpec, StoreSpec};
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::build::bazel::remote::execution::v2::execution_server::Execution;
+use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
 use nativelink_proto::build::bazel::remote::execution::v2::{
-    Action, Command, ExecuteRequest, RequestMetadata, ToolDetails, WaitExecutionRequest,
+    Action, Command, ExecuteRequest, Platform, RequestMetadata, ToolDetails, WaitExecutionRequest,
     digest_function,
 };
 use nativelink_proto::google::longrunning::operations_server::Operations;
@@ -111,6 +112,7 @@ fn make_execution_server_inner(
                 execute_stream_heartbeat_s: heartbeat_s,
                 cas_store: "main_cas".to_string(),
                 scheduler: "main_scheduler".to_string(),
+                platform_route: None,
             },
         )],
         &action_schedulers,
@@ -1140,5 +1142,164 @@ async fn queued_actions_are_stamped_from_the_injected_clock() -> Result<(), Erro
     );
     assert!(response.is_ok());
     assert_eq!(info.insert_timestamp, stamp);
+    Ok(())
+}
+
+fn routed_config(
+    instance_name: &str,
+    scheduler: &str,
+    route: Option<(&[(&str, &str)], &str)>,
+) -> WithInstanceName<ExecutionConfig> {
+    WithInstanceName::new(
+        instance_name.to_string(),
+        ExecutionConfig {
+            experimental_buck2_invocation_isolation: false,
+            execute_stream_heartbeat_s: 0,
+            cas_store: "main_cas".to_string(),
+            scheduler: scheduler.to_string(),
+            platform_route: route.map(|(properties, target)| PlatformRoute {
+                properties: properties
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect(),
+                instance_name: target.to_string(),
+            }),
+        },
+    )
+}
+
+fn provider(scheduler: &Arc<MockActionScheduler>) -> Arc<dyn KnownPlatformPropertyProvider> {
+    scheduler.clone()
+}
+
+/// One instance name serves two platforms: an action with every property of
+/// the route goes to the other instance's scheduler, any other stays. Either
+/// way the action is unchanged, and the operation is named after the instance
+/// that `WaitExecution` has to ask.
+#[nativelink_test]
+async fn platform_route_selects_the_scheduler_by_properties() -> Result<(), Error> {
+    const ROUTE: &[(&str, &str)] = &[("OSFamily", "macos"), ("Pool", "arm64")];
+    let store_manager = make_store_manager().await?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let command_digest = serialize_and_upload_message(
+        &Command::default(),
+        cas_store.as_pin(),
+        &mut DigestHasherFunc::Sha256.hasher(),
+    )
+    .await?;
+    let main = Arc::new(MockActionScheduler::new());
+    let other = Arc::new(MockActionScheduler::new());
+    let schedulers: HashMap<String, Arc<dyn KnownPlatformPropertyProvider>> = HashMap::from([
+        ("main_scheduler".to_string(), provider(&main)),
+        ("other_scheduler".to_string(), provider(&other)),
+    ]);
+    let server = ExecutionServer::new(
+        &[
+            routed_config(INSTANCE_NAME, "main_scheduler", Some((ROUTE, "other"))),
+            routed_config("other", "other_scheduler", None),
+        ],
+        &schedulers,
+        &store_manager,
+    )?;
+
+    for (properties, scheduler, operation_instance) in [
+        (ROUTE, &other, "other"),
+        (&ROUTE[..1], &main, INSTANCE_NAME),
+        (
+            &[("OSFamily", "macos"), ("Pool", "x86_64")],
+            &main,
+            INSTANCE_NAME,
+        ),
+        (&[], &main, INSTANCE_NAME),
+    ] {
+        let action_digest = upload_action(
+            &cas_store,
+            &Action {
+                command_digest: Some(command_digest.into()),
+                input_root_digest: Some(command_digest.into()),
+                platform: Some(Platform {
+                    properties: properties
+                        .iter()
+                        .map(|(name, value)| Property {
+                            name: (*name).to_string(),
+                            value: (*value).to_string(),
+                        })
+                        .collect(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let state = MockActionStateResult {
+            states: vec![Arc::new(ActionState {
+                client_operation_id: OperationId::from("routed_operation"),
+                stage: ActionStage::Queued,
+                action_digest,
+                last_transition_timestamp: SystemTime::UNIX_EPOCH,
+            })],
+        };
+        let (response, (_, info)) = tokio::time::timeout(
+            core::time::Duration::from_secs(10),
+            futures::future::join(
+                server.execute(Request::new(make_execute_request(action_digest))),
+                scheduler.expect_add_action(Ok(Box::new(state))),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{properties:?} went to the wrong scheduler"));
+        assert_eq!(info.unique_qualifier.instance_name(), INSTANCE_NAME);
+        assert_eq!(info.platform_properties.len(), properties.len());
+        let operation = response?
+            .into_inner()
+            .next()
+            .await
+            .expect("the stream starts with the queued state")?;
+        assert_eq!(
+            operation.name,
+            format!("{operation_instance}/routed_operation"),
+            "{properties:?}"
+        );
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn platform_route_that_cannot_work_is_refused() -> Result<(), Error> {
+    const ROUTE: &[(&str, &str)] = &[("OSFamily", "macos")];
+    let store_manager = make_store_manager().await?;
+    let schedulers: HashMap<String, Arc<dyn KnownPlatformPropertyProvider>> = HashMap::from([(
+        "main_scheduler".to_string(),
+        provider(&Arc::new(MockActionScheduler::new())),
+    )]);
+    let new = |configs: &[WithInstanceName<ExecutionConfig>]| {
+        ExecutionServer::new(configs, &schedulers, &store_manager).map(|_| ())
+    };
+    let plain = |name: &str| routed_config(name, "main_scheduler", None);
+    let routed = |name: &str, properties: &'static [(&'static str, &'static str)], to: &str| {
+        routed_config(name, "main_scheduler", Some((properties, to)))
+    };
+    new(&[routed("a", ROUTE, "b"), plain("b")])?;
+    for (case, configs) in [
+        ("no such destination", vec![routed("a", ROUTE, "b")]),
+        ("no properties", vec![routed("a", &[], "b"), plain("b")]),
+        (
+            "unnamed property",
+            vec![routed("a", &[("", "x")], "b"), plain("b")],
+        ),
+        (
+            "two hops",
+            vec![routed("a", ROUTE, "b"), routed("b", ROUTE, "c"), plain("c")],
+        ),
+        ("to itself", vec![routed("a", ROUTE, "a")]),
+        ("same name twice", vec![plain("a"), plain("a")]),
+    ] {
+        let err = new(&configs).expect_err(case);
+        assert_eq!(err.code, Code::InvalidArgument, "{case}: {err:?}");
+    }
+    let mut elsewhere = plain("b");
+    elsewhere.config.cas_store = "other_cas".to_string();
+    store_manager.add_store("other_cas", store_manager.get_store("main_cas").unwrap())?;
+    let err = new(&[routed("a", ROUTE, "b"), elsewhere]).expect_err("another CAS");
+    assert_eq!(err.code, Code::InvalidArgument);
     Ok(())
 }

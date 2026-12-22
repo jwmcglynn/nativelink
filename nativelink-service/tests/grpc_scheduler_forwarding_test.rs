@@ -238,6 +238,7 @@ fn make_execution_server(
                 execute_stream_heartbeat_s: 0,
                 cas_store: "main_cas".to_string(),
                 scheduler: "scheduler".to_string(),
+                platform_route: None,
             },
         )],
         &HashMap::from([("scheduler".to_string(), scheduler)]),

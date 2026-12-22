@@ -528,6 +528,22 @@ pub struct CapabilitiesConfig {
     pub max_batch_total_size_bytes: usize,
 }
 
+/// Sends actions with certain platform properties to another execution
+/// instance of the same listener.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct PlatformRoute {
+    /// An action is routed when it has all of these platform properties with
+    /// exactly these values. Must not be empty.
+    pub properties: HashMap<String, String>,
+
+    /// The `instance_name` of the execution service that runs the routed
+    /// actions. It must use the same `cas_store` and must not have a
+    /// `platform_route` of its own.
+    pub instance_name: InstanceName,
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
@@ -568,6 +584,15 @@ pub struct ExecutionConfig {
     /// The scheduler name referenced in the `schedulers` map in the main config.
     #[serde(deserialize_with = "convert_string_with_shellexpand")]
     pub scheduler: SchedulerRefName,
+
+    /// Lets one instance name serve several platforms: actions that match the
+    /// route run on the scheduler of another execution instance, all others
+    /// on `scheduler`. The action itself, its cache key included, is
+    /// unchanged.
+    ///
+    /// Default: no route
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_route: Option<PlatformRoute>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]

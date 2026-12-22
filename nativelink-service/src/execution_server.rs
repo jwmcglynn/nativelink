@@ -23,7 +23,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use futures::stream::unfold;
 use futures::{Stream, StreamExt};
-use nativelink_config::cas_server::{ExecutionConfig, InstanceName, WithInstanceName};
+use nativelink_config::cas_server::{
+    ExecutionConfig, InstanceName, PlatformRoute, WithInstanceName,
+};
 use nativelink_error::{Error, ErrorContext, ResultExt, make_input_err, missing_blob_subject};
 use nativelink_proto::build::bazel::remote::execution::v2::execution_server::{
     Execution, ExecutionServer as Server,
@@ -233,8 +235,38 @@ impl fmt::Display for NativelinkOperationId {
     }
 }
 
+/// Refuses a route that could send an action nowhere, in circles, or to a
+/// scheduler whose workers cannot read the action's inputs.
+fn validate_platform_route(
+    config: &WithInstanceName<ExecutionConfig>,
+    route: &PlatformRoute,
+    configs: &[WithInstanceName<ExecutionConfig>],
+) -> Result<(), Error> {
+    let target = configs
+        .iter()
+        .find(|target| target.instance_name == route.instance_name)
+        .ok_or_else(|| {
+            make_input_err!(
+                "Unknown platform route destination '{}'",
+                route.instance_name
+            )
+        })?;
+    if route.properties.is_empty()
+        || route.properties.keys().any(String::is_empty)
+        || target.cas_store != config.cas_store
+        || target.platform_route.is_some()
+    {
+        return Err(make_input_err!(
+            "The platform route of '{}' needs named properties and a destination that has the same 'cas_store' and no route of its own",
+            config.instance_name
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct InstanceInfo {
+    platform_route: Option<PlatformRoute>,
     scheduler: Arc<dyn KnownPlatformPropertyProvider>,
     cas_store: Store,
     buck2_invocation_isolation: bool,
@@ -431,9 +463,20 @@ impl ExecutionServer {
                 })?
                 .clone();
 
+            if instance_infos.contains_key(&config.instance_name) {
+                return Err(make_input_err!(
+                    "Duplicate execution instance '{}'",
+                    config.instance_name
+                ));
+            }
+            if let Some(route) = &config.platform_route {
+                validate_platform_route(config, route, configs)?;
+            }
+
             instance_infos.insert(
                 config.instance_name.clone(),
                 InstanceInfo {
+                    platform_route: config.platform_route.clone(),
                     scheduler,
                     cas_store,
                     buck2_invocation_isolation: config.experimental_buck2_invocation_isolation,
@@ -752,15 +795,31 @@ impl ExecutionServer {
             )
             .await?;
 
-        let action_listener = instance_info
-            .scheduler
+        // The action keeps its instance name and with it its cache key. The
+        // operation is named after the instance whose scheduler owns it, so
+        // that WaitExecution and GetOperation find it there.
+        let (scheduler, operation_instance) = match &instance_info.platform_route {
+            Some(route)
+                if route.properties.iter().all(|(key, value)| {
+                    action_info.platform_properties.get(key) == Some(value)
+                }) =>
+            {
+                let target = self
+                    .instance_infos
+                    .get(&route.instance_name)
+                    .err_tip(|| "Platform route has no destination")?;
+                (&target.scheduler, route.instance_name.clone())
+            }
+            _ => (&instance_info.scheduler, instance_name),
+        };
+        let action_listener = scheduler
             .add_action(OperationId::default(), Arc::new(action_info))
             .await
             .err_tip(|| "Failed to schedule task")?;
 
         Ok(ExecuteOutcome::Stream(Self::to_execute_stream(
             &NativelinkOperationId::new(
-                instance_name,
+                operation_instance,
                 action_listener
                     .as_state()
                     .await
