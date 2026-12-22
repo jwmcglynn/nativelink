@@ -47,6 +47,16 @@ pub struct SerializedLRU<K> {
 struct EvictionItem<T: LenEntry + Debug> {
     seconds_since_anchor: i32,
     data: T,
+    /// Bytes charged for the item on top of `data.len()`, see
+    /// [`EvictingMap::charge_extra_if`].
+    extra_len: u64,
+}
+
+impl<T: LenEntry + Debug> EvictionItem<T> {
+    /// What the item counts for against `max_bytes`.
+    fn charged_len(&self) -> u64 {
+        self.data.len().saturating_add(self.extra_len)
+    }
 }
 
 pub trait LenEntry: 'static {
@@ -197,7 +207,7 @@ impl<
 
         self.evictable_lru.pop(key.borrow());
         if let Some(entry) = self.lru.peek(key.borrow()) {
-            self.leased_bytes += entry.data.len();
+            self.leased_bytes += entry.charged_len();
         }
         self.leased_items += 1;
         self.leases.insert(key, 1);
@@ -218,7 +228,7 @@ impl<
             .0;
         self.leased_items -= 1;
         if let Some(entry) = self.lru.peek(leased_key.borrow()) {
-            self.leased_bytes -= entry.data.len();
+            self.leased_bytes -= entry.charged_len();
         }
         Some(leased_key)
     }
@@ -267,17 +277,17 @@ impl<
         // Keep every auxiliary resident index in sync with the main LRU.
         self.evictable_lru.pop(key);
         if self.is_leased(key) {
-            self.leased_bytes -= eviction_item.data.len();
+            self.leased_bytes -= eviction_item.charged_len();
         }
-        self.sum_store_size -= eviction_item.data.len();
-        self.pending_size_delta -= saturating_i64(eviction_item.data.len());
+        self.sum_store_size -= eviction_item.charged_len();
+        self.pending_size_delta -= saturating_i64(eviction_item.charged_len());
         self.pending_entries_delta -= 1;
         if replaced {
             self.replaced_items.inc();
-            self.replaced_bytes.add(eviction_item.data.len());
+            self.replaced_bytes.add(eviction_item.charged_len());
         } else {
             self.evicted_items.inc();
-            self.evicted_bytes.add(eviction_item.data.len());
+            self.evicted_bytes.add(eviction_item.charged_len());
         }
 
         let callbacks = self
@@ -299,7 +309,7 @@ impl<
         T: Clone,
     {
         let is_leased = self.is_leased(key.borrow());
-        let new_item_size = eviction_item.data.len();
+        let new_item_size = eviction_item.charged_len();
         let replaced_item = self
             .lru
             .put(key.clone(), eviction_item)
@@ -964,6 +974,7 @@ where
             let eviction_item = EvictionItem {
                 seconds_since_anchor,
                 data,
+                extra_len: 0,
             };
 
             if let Some((old_item, futures)) = state.put(&key, eviction_item) {
@@ -1077,6 +1088,57 @@ where
         }
     }
 
+    /// Charges the entry for `key` for `extra_len` bytes on top of its own
+    /// `len()`, in place of what an earlier call charged, and evicts other
+    /// entries to make room. Use it for what lives and dies with the entry,
+    /// such as a second file derived from it. The charge ends when the entry
+    /// is removed or replaced.
+    ///
+    /// Returns whether the entry carries the charge: false when `key` is not
+    /// in the map, when `cond` refuses the entry it holds, or when the entry
+    /// does not fit with the charge, in which case it keeps its old one.
+    pub async fn charge_extra_if<F>(&self, key: &Q, extra_len: u64, cond: F) -> bool
+    where
+        F: FnOnce(&T) -> bool + Send,
+    {
+        let (charged, items_to_unref, removal_futures) = {
+            let mut state = self.state.lock();
+            // An entry about to grow is in use; the others are evicted first.
+            state.touch_evictable(key);
+            let Some(entry) = state.lru.get_mut(key) else {
+                return false;
+            };
+            if !cond(&entry.data) {
+                return false;
+            }
+            let old_len = entry.charged_len();
+            let new_len = entry.data.len().saturating_add(extra_len);
+            // Refused before it evicts everything else and then itself.
+            if self.max_bytes != 0 && new_len >= self.max_bytes.saturating_sub(self.evict_bytes) {
+                return false;
+            }
+            entry.extra_len = extra_len;
+            state.sum_store_size = state.sum_store_size - old_len + new_len;
+            state.pending_size_delta += saturating_i64(new_len) - saturating_i64(old_len);
+            if state.is_leased(key) {
+                state.leased_bytes = state.leased_bytes - old_len + new_len;
+            }
+            let (items_to_unref, removal_futures) = if new_len > old_len {
+                self.evict_items(&mut state)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            (state.lru.contains(key), items_to_unref, removal_futures)
+        };
+
+        self.flush_cache_size_metrics();
+        let mut futures: FuturesUnordered<_> = removal_futures.into_iter().collect();
+        while futures.next().await.is_some() {}
+        let mut futures: FuturesUnordered<_> = items_to_unref.iter().map(LenEntry::unref).collect();
+        while futures.next().await.is_some() {}
+        charged
+    }
+
     pub fn add_remove_callback(&self, callback: C) {
         self.state.lock().add_remove_callback(callback);
     }
@@ -1144,6 +1206,7 @@ mod tests {
                 EvictionItem {
                     seconds_since_anchor: 0,
                     data: TestEntry(1),
+                    extra_len: 0,
                 },
             );
             assert!(replaced.is_none());

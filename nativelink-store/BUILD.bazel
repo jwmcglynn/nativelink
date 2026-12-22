@@ -150,6 +150,7 @@ rust_test_suite(
         "tests/existence_store_test.rs",
         "tests/external_store_test.rs",
         "tests/fast_slow_store_test.rs",
+        "tests/filesystem_store_executable_budget_test.rs",
         "tests/filesystem_store_test.rs",
         "tests/gcs_client_test.rs",
         "tests/gcs_store_test.rs",

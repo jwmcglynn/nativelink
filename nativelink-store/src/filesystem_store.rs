@@ -52,7 +52,7 @@ use nativelink_util::store_trait::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Take};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::ReadDirStream;
 use tracing::{debug, error, info, trace, warn};
 
@@ -148,6 +148,61 @@ pub struct SharedContext {
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
     content_path: String,
+    /// Number of files that no longer count against the eviction limits but
+    /// could not be deleted yet.
+    #[metric(help = "Number of files that could not be deleted yet")]
+    unreclaimed_files: AtomicU64,
+}
+
+impl SharedContext {
+    /// Refuses new files until `path`, which could not be deleted, is gone.
+    /// Until then the store does not know how much of the disk it uses, so
+    /// taking more could fill it. What is cached stays readable. The deletion
+    /// is tried again in the background, and opening the store again counts
+    /// every file afresh.
+    fn stop_new_allocations_until_deleted(self: &Arc<Self>, path: OsString) {
+        const MAX_RETRY_DELAY: Duration = Duration::from_mins(1);
+        error!(
+            content_path = %self.content_path,
+            ?path,
+            "Unreclaimed filesystem allocation prevents new allocations"
+        );
+        self.unreclaimed_files.fetch_add(1, Ordering::Relaxed);
+        let shared_context = Arc::downgrade(self);
+        background_spawn!("filesystem_retry_delete_file", async move {
+            let mut delay = Duration::from_secs(1);
+            loop {
+                sleep(delay).await;
+                delay = (delay * 2).min(MAX_RETRY_DELAY);
+                let Some(shared_context) = shared_context.upgrade() else {
+                    return;
+                };
+                match fs::remove_file(&path).await {
+                    Err(err) if err.code != Code::NotFound => {
+                        warn!(?path, ?err, "Still failed to delete file");
+                    }
+                    _ => {
+                        shared_context
+                            .unreclaimed_files
+                            .fetch_sub(1, Ordering::Relaxed);
+                        info!(?path, "Reclaimed filesystem allocation");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn check_new_allocation(&self) -> Result<(), Error> {
+        if self.unreclaimed_files.load(Ordering::Relaxed) != 0 {
+            return Err(make_err!(
+                Code::ResourceExhausted,
+                "Filesystem store {} takes no new files until it can delete an old one",
+                self.content_path
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Eq, PartialEq, Debug)]
@@ -248,7 +303,10 @@ impl Drop for EncodedFilePath {
                 Err(err) if err.code == Code::NotFound => {
                     debug!(?file_path, "File already gone, nothing to delete");
                 }
-                Err(err) => error!(?file_path, ?err, "Failed to delete file"),
+                Err(err) => {
+                    error!(?file_path, ?err, "Failed to delete file");
+                    shared_context.stop_new_allocations_until_deleted(file_path.clone());
+                }
             }
             // .fetch_sub returns previous value, so we subtract one to get approximate current value
             let current_active_drop_spawns = shared_context
@@ -626,6 +684,9 @@ impl LenEntry for FileEntryImpl {
                     ?err,
                     "Failed to rename file",
                 );
+                encoded_file_path
+                    .shared_context
+                    .stop_new_allocations_until_deleted(from_path.to_os_string());
             }
         } else {
             debug!(
@@ -668,6 +729,48 @@ pub fn key_and_generation_from_file_v2(
     };
 
     Ok((key, generation))
+}
+
+#[cfg(unix)]
+type ExecutableLocks = std::sync::Mutex<HashMap<DigestInfo, Arc<Mutex<()>>>>;
+
+/// A place in line for the lock of one digest's executable variant. The lock
+/// leaves the table with the last one in line, so everyone who wants the same
+/// digest shares one lock and the table stays small.
+#[cfg(unix)]
+struct ExecutableLock {
+    locks: Arc<ExecutableLocks>,
+    digest: DigestInfo,
+    lock: Arc<Mutex<()>>,
+}
+
+#[cfg(unix)]
+impl ExecutableLock {
+    fn new(locks: &Arc<ExecutableLocks>, digest: DigestInfo) -> Self {
+        let lock = locks
+            .lock()
+            .expect("executable_locks poisoned")
+            .entry(digest)
+            .or_default()
+            .clone();
+        Self {
+            locks: locks.clone(),
+            digest,
+            lock,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ExecutableLock {
+    fn drop(&mut self) {
+        let mut locks = self.locks.lock().expect("executable_locks poisoned");
+        // The table's own reference and this one. New ones are only made
+        // under the lock held here.
+        if Arc::strong_count(&self.lock) <= 2 {
+            locks.remove(&self.digest);
+        }
+    }
 }
 
 /// The number of files to read the metadata for at the same time when running
@@ -951,8 +1054,11 @@ async fn add_files_to_cache<Fe: FileEntry>(
     )?))
 }
 
-async fn prune_temp_path(temp_path: &str) -> Result<(), Error> {
-    async fn prune_temp_inner(temp_path: &str, subpath: &str) -> Result<(), Error> {
+/// Deletes what an earlier run left in the temp directory. Nothing counts those
+/// files against `max_bytes`, so a writable store does not open if one of them
+/// stays.
+async fn prune_temp_path(temp_path: &str, writable: bool) -> Result<(), Error> {
+    async fn prune_temp_inner(temp_path: &str, subpath: &str, writable: bool) -> Result<(), Error> {
         let (_permit, dir_handle) = match fs::read_dir(format!("{temp_path}/{subpath}")).await {
             Ok(dir_handle) => dir_handle.into_inner(),
             Err(err) if err.code == Code::NotFound => return Ok(()),
@@ -967,6 +1073,14 @@ async fn prune_temp_path(temp_path: &str) -> Result<(), Error> {
         while let Some(dir_entry) = read_dir_stream.next().await {
             let path = dir_entry?.path();
             if let Err(err) = fs::remove_file(&path).await {
+                if writable && err.code != Code::NotFound {
+                    return Err(err).err_tip(|| {
+                        format!(
+                            "Failed to reclaim filesystem temporary during startup: {}",
+                            path.display()
+                        )
+                    });
+                }
                 warn!(?path, ?err, "Failed to delete file",);
             }
         }
@@ -979,7 +1093,7 @@ async fn prune_temp_path(temp_path: &str) -> Result<(), Error> {
         STR_FOLDER_V1,
         DIGEST_FOLDER_V1,
     ] {
-        prune_temp_inner(temp_path, folder).await?;
+        prune_temp_inner(temp_path, folder, writable).await?;
     }
     Ok(())
 }
@@ -1111,14 +1225,13 @@ where
 /// Deletes a digest's `.exec` variant (see
 /// [`FilesystemStore::get_executable_source`]) when that digest is
 /// evicted or replaced in the primary CAS `evicting_map`. Without this, the
-/// `.exec` directory is invisible to `max_bytes` and is only ever cleared by
-/// the startup `remove_dir_all`, so it grows without bound at runtime (#2474).
-/// Tying its lifetime to the primary entry instead bounds total disk use to
-/// roughly `2 * max_bytes` in the worst case (every blob also executable).
+/// `.exec` directory is only ever cleared by the startup `remove_dir_all`, so
+/// it grows without bound at runtime (#2474). The map charges the variant's
+/// size to the primary entry, so both files count against `max_bytes`.
 #[cfg(unix)]
 #[derive(Debug)]
 struct ExecutableVariantRemover {
-    content_path: String,
+    shared_context: Arc<SharedContext>,
 }
 
 #[cfg(unix)]
@@ -1139,7 +1252,8 @@ impl RemoveItemCallback for ExecutableVariantRemover {
                 &[DIGEST_FOLDER_V2]
             };
             for folder in folders {
-                let variant_path = executable_variant_path(&self.content_path, folder, &digest);
+                let variant_path =
+                    executable_variant_path(&self.shared_context.content_path, folder, &digest);
                 match fs::remove_file(&variant_path).await {
                     Ok(()) => {
                         debug!(
@@ -1156,6 +1270,8 @@ impl RemoveItemCallback for ExecutableVariantRemover {
                             ?err,
                             "Failed to delete executable variant for evicted digest"
                         );
+                        self.shared_context
+                            .stop_new_allocations_until_deleted(variant_path);
                         return;
                     }
                 }
@@ -1192,7 +1308,7 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     /// opened exactly once. The outer lock is sync and only ever held to
     /// get/insert/remove the per-digest async lock — never across I/O.
     #[cfg(unix)]
-    executable_locks: std::sync::Mutex<HashMap<DigestInfo, Arc<Mutex<()>>>>,
+    executable_locks: Arc<ExecutableLocks>,
     /// False when the startup wipe could not safely remove old executable
     /// variants from a read-only filesystem. Ordinary CAS reads remain
     /// available, but executable hardlink sources must not reuse stale files.
@@ -1231,6 +1347,13 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let eviction_policy = spec.eviction_policy.as_ref().unwrap_or(&empty_policy);
         let evicting_map = Arc::new(EvictingMap::new(eviction_policy, now));
 
+        let shared_context = Arc::new(SharedContext {
+            active_drop_spawns: AtomicU64::new(0),
+            temp_path: spec.temp_path.clone(),
+            content_path: spec.content_path.clone(),
+            unreclaimed_files: AtomicU64::new(0),
+        });
+
         // Create the generation-aware temp and content directories.
 
         let temp_dirs_writable = create_subdirs(&spec.temp_path).await?;
@@ -1261,18 +1384,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 // and repeated deletion warnings would obscure the fallback.
                 evicting_map.add_remove_callback(RemoveCallbackHolder::new(Arc::new(
                     ExecutableVariantRemover {
-                        content_path: spec.content_path.clone(),
+                        shared_context: shared_context.clone(),
                     },
                 )));
             }
             enabled
         };
-
-        let shared_context = Arc::new(SharedContext {
-            active_drop_spawns: AtomicU64::new(0),
-            temp_path: spec.temp_path.clone(),
-            content_path: spec.content_path.clone(),
-        });
 
         let block_size = if spec.block_size == 0 {
             DEFAULT_BLOCK_SIZE
@@ -1288,7 +1405,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             migrate,
         )
         .await?;
-        prune_temp_path(&shared_context.temp_path).await?;
+        prune_temp_path(&shared_context.temp_path, migrate).await?;
 
         let read_buffer_size = if spec.read_buffer_size == 0 {
             DEFAULT_BUFF_SIZE
@@ -1314,7 +1431,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             write_semaphore,
             durability,
             #[cfg(unix)]
-            executable_locks: std::sync::Mutex::new(HashMap::new()),
+            executable_locks: Arc::default(),
             #[cfg(unix)]
             executable_variants_enabled,
         }))
@@ -1530,53 +1647,28 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             return Ok(source);
         }
 
-        // Single-flight: exactly one task ever opens a writable fd for this
-        // variant. Without this, a cold-cache burst of concurrent actions
-        // would each open a writer for the same executable — the very window
-        // ETXTBSY exploits.
-        let lock = {
-            let mut locks = self
-                .executable_locks
-                .lock()
-                .expect("executable_locks poisoned");
-            locks
-                .entry(*digest)
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
-        let _guard = lock.lock().await;
+        let store = self
+            .get_arc()
+            .ok_or_else(|| make_err!(Code::Internal, "Store is shutting down"))?;
+        let digest = *digest;
+        // A task of its own, so that a caller that goes away cannot leave the
+        // copy, its charge or its lock behind half done.
+        background_spawn!("filesystem_store_create_executable_variant", async move {
+            // Single-flight: exactly one task ever opens a writable fd for
+            // this variant. Without this, a cold-cache burst of concurrent
+            // actions would each open a writer for the same executable: the
+            // very window ETXTBSY exploits.
+            let lock = ExecutableLock::new(&store.executable_locks, digest);
+            let _guard = lock.lock.lock().await;
 
-        // Re-check: another task may have constructed it while we waited.
-        if let Some(source) = self.materialized_variant(digest).await {
-            self.forget_executable_lock(digest);
-            return Ok(source);
-        }
-
-        let result = self.create_executable_variant(digest).await;
-
-        // The digest may have been evicted mid-copy: its eviction callback ran
-        // before the rename published the variant, so nothing owns the file
-        // anymore. This orphans the variant from eviction accounting, but the
-        // race is rare enough (needs an eviction to land in the narrow window
-        // between rename and this check, on a digest's first-ever variant
-        // materialization) that it's a self-limiting leak, not a systemic one
-        // — cheaper to log and let this action succeed with the still-valid
-        // file than to fail an otherwise-successful action over it.
-        if let Ok(source) = &result
-            && self.evicting_map.get(&digest.into()).await.is_none()
-        {
-            warn!(
-                %digest,
-                variant_path = ?source.path(),
-                "Digest evicted while materializing its executable variant; \
-                 variant is now untracked by eviction accounting"
-            );
-        }
-
-        // Drop the per-digest lock entry regardless of outcome so the map
-        // cannot grow unbounded; a concurrent waiter already cloned the Arc.
-        self.forget_executable_lock(digest);
-        result
+            // Re-check: another task may have constructed it while we waited.
+            if let Some(source) = store.materialized_variant(&digest).await {
+                return Ok(source);
+            }
+            store.create_executable_variant(&digest).await
+        })
+        .await
+        .err_tip(|| "Executable variant task failed")?
     }
 
     /// Non-unix has no executable bit and no `ETXTBSY`, so just hardlink the
@@ -1592,17 +1684,13 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
     }
 
-    #[cfg(unix)]
-    fn forget_executable_lock(&self, digest: &DigestInfo) {
-        self.executable_locks
-            .lock()
-            .expect("executable_locks poisoned")
-            .remove(digest);
-    }
-
     /// Materializes the 0o555 executable variant for `digest`, in the folder
     /// that says how callers materialize it. Must be called under the
-    /// per-digest single-flight guard.
+    /// per-digest single-flight guard, and not be canceled.
+    ///
+    /// The copy takes as much disk as the blob, so its size is charged to the
+    /// blob's entry before it is made and evicts other blobs when the store is
+    /// full.
     #[cfg(unix)]
     async fn create_executable_variant(
         &self,
@@ -1614,6 +1702,26 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .get_file_entry_for_digest(digest)
             .await
             .err_tip(|| "Resolving CAS blob for executable variant")?;
+        self.shared_context.check_new_allocation()?;
+        if !self
+            .charge_executable_variant(digest, &file_entry, file_entry.size_on_disk())
+            .await
+        {
+            // Not found when the blob was evicted, which the caller recovers
+            // from by fetching it again.
+            let current = self.get_file_entry_for_digest(digest).await?;
+            return Err(if Arc::ptr_eq(&current, &file_entry) {
+                make_err!(
+                    Code::ResourceExhausted,
+                    "{digest} and its executable copy do not both fit in the filesystem store"
+                )
+            } else {
+                make_err!(
+                    Code::NotFound,
+                    "{digest} was replaced before its executable copy was made"
+                )
+            });
+        }
         let src_path = file_entry
             .get_file_path_locked(|p| async move { Ok(p) })
             .await?;
@@ -1622,17 +1730,24 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let private_path = self.variant_path(MAIN_EXECUTABLE_FOLDER, digest);
         let mut temp_owned = shared_path.clone();
         temp_owned.push(".tmp");
+        let temp_path = temp_owned.clone();
         let rename_fn = self.rename_fn;
 
         // All of this is blocking std::fs; run it off the async runtime. The
         // writable fd opened by `copy` is fully closed before the `rename`
         // publishes the inode, so no reachable hardlink of the variant ever has
         // an open writer.
-        spawn_blocking!(
+        let created = spawn_blocking!(
             "filesystem_store_executable_variant",
             move || -> Result<ExecutableSource, Error> {
                 std::fs::copy(&src_path, &temp_owned).map_err(|e| {
-                    make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
+                    // The blob was evicted since its path was resolved.
+                    let code = if e.kind() == std::io::ErrorKind::NotFound {
+                        Code::NotFound
+                    } else {
+                        Code::Internal
+                    };
+                    make_err!(code, "executable-variant copy failed: {e:?}")
                 })?;
                 fs::set_file_mode_readonly_sync(&temp_owned, true).map_err(|e| {
                     make_err!(
@@ -1670,7 +1785,62 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             }
         )
         .await
-        .err_tip(|| "executable-variant spawn_blocking join failed")?
+        .err_tip(|| "executable-variant spawn_blocking join failed")
+        .flatten();
+
+        let source = match created {
+            Ok(source) => source,
+            Err(err) => {
+                if self.remove_executable_file(&temp_path).await {
+                    self.charge_executable_variant(digest, &file_entry, 0).await;
+                }
+                return Err(err);
+            }
+        };
+
+        // Eviction deletes the variant along with the blob. If it ran before
+        // the variant was published, nobody else will.
+        let current = self.evicting_map.get(&digest.into()).await;
+        if current.is_none_or(|current| !Arc::ptr_eq(&current, &file_entry)) {
+            self.remove_executable_file(source.path()).await;
+            return Err(make_err!(
+                Code::NotFound,
+                "{digest} was evicted while its executable copy was made"
+            ));
+        }
+        Ok(source)
+    }
+
+    /// Charges the entry for `digest` for an executable copy of `bytes`, if it
+    /// is still `file_entry`. Returns whether it carries the charge.
+    #[cfg(unix)]
+    async fn charge_executable_variant(
+        &self,
+        digest: &DigestInfo,
+        file_entry: &Arc<Fe>,
+        bytes: u64,
+    ) -> bool {
+        self.evicting_map
+            .charge_extra_if(&digest.into(), bytes, |entry| {
+                Arc::ptr_eq(entry, file_entry)
+            })
+            .await
+    }
+
+    /// Deletes a file of the executable directory that nothing refers to.
+    /// Returns whether it is gone.
+    #[cfg(unix)]
+    async fn remove_executable_file(&self, path: &OsStr) -> bool {
+        match fs::remove_file(path).await {
+            Ok(()) => true,
+            Err(err) if err.code == Code::NotFound => true,
+            Err(err) => {
+                warn!(?path, ?err, "Failed to delete an executable copy");
+                self.shared_context
+                    .stop_new_allocations_until_deleted(path.to_os_string());
+                false
+            }
+        }
     }
 
     pub async fn get_file_entry_for_digest(&self, digest: &DigestInfo) -> Result<Arc<Fe>, Error> {
@@ -1874,6 +2044,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         &self,
         temp_key: StoreKey<'static>,
     ) -> Result<(Fe, FileSlot, OsString), Error> {
+        self.shared_context.check_new_allocation()?;
         let generation = self.get_and_update_generation()?;
 
         Fe::make_and_open_file(
@@ -2047,6 +2218,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             // Empty CAS blobs are implicit; ordinary empty values still need a file.
             return Ok((0, None));
         }
+        self.shared_context.check_new_allocation()?;
         let generation = self.get_and_update_generation()?;
         let entry = Fe::create(
             file_size,
@@ -2184,6 +2356,13 @@ impl<Fe: FileEntry> HealthStatusIndicator for FilesystemStore<Fe> {
     /// indicator.
     async fn check_health(&self, _namespace: Cow<'static, str>) -> HealthStatus {
         const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+        if let Err(err) = self.shared_context.check_new_allocation() {
+            return HealthStatus::new_failed(
+                self,
+                format!("FilesystemStore::check_health: {err}").into(),
+            );
+        }
 
         let content_path = &self.shared_context.content_path;
         let stat = tokio::fs::metadata(&content_path);
