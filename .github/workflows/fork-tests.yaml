@@ -1,0 +1,66 @@
+---
+name: Fork tests
+
+# Upstream runs its Linux and macOS tests outside GitHub Actions. This runs
+# the tests of the crates that this fork changes on every pull request.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTFLAGS: -Dwarnings
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        toolchain: [1.97.1] # Same as Nix
+    name: ${{ matrix.os }} / ${{ matrix.toolchain }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: >- # v6.0.2
+          actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal && rustup default ${{ matrix.toolchain }}
+
+      - name: Rust cache
+        uses: >- # v2.9.1
+          Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+
+      - name: Test
+        run: >-
+          cargo test --locked --no-fail-fast
+          --package nativelink
+          --package nativelink-config
+          --package nativelink-scheduler
+          --package nativelink-service
+          --package nativelink-util
+          --package nativelink-worker
+
+      # The other tests of this crate need database servers.
+      - name: Test the fast/slow store and the disk budget
+        run: >-
+          cargo test --locked --no-fail-fast --package nativelink-store
+          --test fast_slow_store_test
+          --test filesystem_store_executable_budget_test
+          --test filesystem_store_lock_test
+
+      # Some of these wait until no file is open in the whole process.
+      - name: Test the filesystem store one test at a time
+        run: >-
+          cargo test --locked --package nativelink-store
+          --test filesystem_store_test -- --test-threads=1
