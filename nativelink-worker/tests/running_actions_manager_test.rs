@@ -503,6 +503,148 @@ mod tests {
         previous_time
     }
 
+    /// Actions that stage cached inputs at the same time keep about one thread
+    /// each busy, whatever the number of their files. One thread per file makes
+    /// hundreds of them wait for the same filesystem locks, and every other
+    /// file operation of the worker waits behind them.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the second runtime must start without blocking threads"
+    )]
+    fn staging_cached_inputs_keeps_one_thread_per_action_busy()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use core::sync::atomic::AtomicUsize;
+
+        const ACTIONS: usize = 4;
+        const FILES: usize = 300;
+        static BLOCKING_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+        let stage_all = async |cas: &FastSlowStore, fast: &FilesystemStore, root: &DigestInfo| {
+            let base = PathBuf::from(make_temp_path("staging_threads"));
+            let staged = future::try_join_all((0..ACTIONS).map(|action| {
+                let directory = base.join(action.to_string());
+                async move {
+                    fs::create_dir_all(&directory).await?;
+                    let directory = directory.to_str().unwrap();
+                    download_to_directory(cas, Pin::new(fast), root, directory).await?;
+                    Ok::<_, Error>(std::fs::read_dir(directory)?.count())
+                }
+            }))
+            .await?;
+            assert_eq!(staged, [FILES; ACTIONS]);
+            Ok::<_, Error>(())
+        };
+
+        // The first runtime fetches everything into the fast store.
+        let (fast_store, cas_store, root) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let (fast_store, slow_store, cas_store, _ac_store) = setup_stores().await?;
+                let content = Bytes::from_static(b"an input");
+                let digest = DigestInfo::new([83u8; 32], content.len() as u64);
+                slow_store.update_oneshot(digest, content).await?;
+                let directory = Directory {
+                    files: (0..FILES)
+                        .map(|index| FileNode {
+                            name: format!("{index:03}.h"),
+                            digest: Some(digest.into()),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                let root = DigestInfo::new([84u8; 32], directory.len() as u64);
+                slow_store.update_oneshot(root, directory.into()).await?;
+                stage_all(&cas_store, &fast_store, &root).await?;
+                Ok::<_, Box<dyn core::error::Error>>((fast_store, cas_store, root))
+            })?;
+
+        // The second one starts without threads for blocking work, and adds
+        // one only when all it has are busy.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(|| {
+                BLOCKING_THREADS.fetch_add(1, Ordering::Relaxed);
+            })
+            .build()?
+            .block_on(stage_all(&cas_store, &fast_store, &root))?;
+        let threads = BLOCKING_THREADS.load(Ordering::Relaxed);
+        assert!(threads > 0, "the count is not connected to the runtime");
+        // Twice, since a thread that has just finished a batch may not be idle
+        // yet when its action starts the next one.
+        assert!(
+            threads <= 2 * ACTIONS,
+            "{ACTIONS} actions with {FILES} files each kept {threads} threads busy"
+        );
+        Ok(())
+    }
+
+    /// A worker whose fast store is the CAS itself has nothing behind it. An
+    /// input that was evicted there must be named in the error all the same,
+    /// since that is how the client knows to upload it again.
+    #[nativelink_test]
+    async fn missing_input_without_a_slow_store_is_named() -> Result<(), Error> {
+        use nativelink_config::stores::NoopSpec;
+        use nativelink_store::noop_store::NoopStore;
+
+        let fast_config = FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: make_temp_path("temp_path"),
+            ..Default::default()
+        };
+        let fast_store = FilesystemStore::new(&fast_config).await?;
+        let cas_store = FastSlowStore::new(
+            &FastSlowSpec {
+                fast: StoreSpec::Filesystem(fast_config),
+                slow: StoreSpec::Noop(NoopSpec::default()),
+                fast_direction: StoreDirection::default(),
+                slow_direction: StoreDirection::default(),
+                bypass_dedup_threshold_bytes: 0,
+                has_slow_write_wait_timeout_s: 0,
+                leader_inactivity_timeout_s: 0,
+            },
+            Store::new(fast_store.clone()),
+            Store::new(NoopStore::new()),
+        );
+        for is_executable in [false, true] {
+            let missing = DigestInfo::new([87u8; 32], 5);
+            let directory = Directory {
+                files: vec![FileNode {
+                    name: "input".into(),
+                    digest: Some(missing.into()),
+                    is_executable,
+                    node_properties: None,
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let root = DigestInfo::new([88 + u8::from(is_executable); 32], directory.len() as u64);
+            fast_store.update_oneshot(root, directory.into()).await?;
+            let staged = tempfile::TempDir::new()?;
+            let err = download_to_directory(
+                cas_store.as_ref(),
+                fast_store.as_pin(),
+                &root,
+                staged.path().to_str().unwrap(),
+            )
+            .await
+            .expect_err("the input does not exist");
+            assert_eq!(err.code, Code::NotFound, "{err:?}");
+            assert!(
+                matches!(
+                    &err.context,
+                    nativelink_error::ErrorContext::MissingDigest { hash, size: 5, .. }
+                        if *hash == missing.packed_hash().to_string()
+                ),
+                "{err:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[nativelink_test]
     async fn download_to_directory_file_download_test() -> Result<(), Box<dyn core::error::Error>> {
         const FILE1_NAME: &str = "file1.txt";
@@ -13671,6 +13813,317 @@ done
             (10..120_000).contains(&resource_usage.cpu_time_ms),
             "expected plausible CPU time (10ms..120s), got {resource_usage:?}"
         );
+        Ok(())
+    }
+
+    /// Makes an action that runs `script` as the executable `./tool` in the
+    /// directory `work` without namespaces, and waits for `sleep_fn` as its
+    /// timeout. Returns the store of its outputs too.
+    #[cfg(target_family = "unix")]
+    async fn script_without_namespaces(
+        script: &str,
+        output_paths: &[&str],
+        root_action_directory: String,
+        sleep_fn: fn(Duration) -> future::BoxFuture<'static, ()>,
+    ) -> Result<
+        (
+            Arc<RunningActionsManagerImpl>,
+            Arc<RunningActionImpl>,
+            Arc<MemoryStore>,
+        ),
+        Box<dyn core::error::Error>,
+    > {
+        const WORKER_ID: &str = "foo_worker_id";
+
+        let (_, slow_store, cas_store, ac_store) = setup_stores().await?;
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager = Arc::new(RunningActionsManagerImpl::new_with_callbacks(
+            RunningActionsManagerArgs {
+                root_action_directory,
+                execution_configuration: ExecutionConfiguration {
+                    set_tmpdir: true,
+                    ..Default::default()
+                },
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
+                max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
+                max_cleanup_backoff: Duration::from_millis(DEFAULT_MAX_CLEANUP_BACKOFF),
+                timeout_handled_externally: false,
+                directory_cache: None,
+                active_input_leases: true,
+                #[cfg(target_os = "linux")]
+                readonly_input_mounts: Vec::new(),
+                #[cfg(target_os = "linux")]
+                use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+            },
+            Callbacks {
+                now_fn: SystemTime::now,
+                sleep_fn,
+            },
+        )?);
+
+        let script_digest =
+            compute_buf_digest(script.as_bytes(), &mut DigestHasherFunc::Sha256.hasher());
+        cas_store
+            .as_ref()
+            .update_oneshot(script_digest, Bytes::copy_from_slice(script.as_bytes()))
+            .await?;
+        let work_digest = serialize_and_upload_message(
+            &Directory {
+                files: vec![FileNode {
+                    name: "tool".to_string(),
+                    digest: Some(script_digest.into()),
+                    is_executable: true,
+                    node_properties: None,
+                }],
+                ..Default::default()
+            },
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory {
+                directories: vec![DirectoryNode {
+                    name: "work".to_string(),
+                    digest: Some(work_digest.into()),
+                }],
+                ..Default::default()
+            },
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let command_digest = serialize_and_upload_message(
+            &Command {
+                arguments: vec!["./tool".to_string(), "an argument".to_string()],
+                working_directory: "work".to_string(),
+                environment_variables: vec![EnvironmentVariable {
+                    name: "PATH".to_string(),
+                    value: env::var("PATH")?,
+                }],
+                output_paths: output_paths.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            },
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action_digest = serialize_and_upload_message(
+            &Action {
+                command_digest: Some(command_digest.into()),
+                input_root_digest: Some(input_root_digest.into()),
+                ..Default::default()
+            },
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+
+        let action = running_actions_manager
+            .clone()
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                start_execute_for(action_digest, &OperationId::default().to_string()),
+            )
+            .await?;
+        Ok((running_actions_manager, action, slow_store))
+    }
+
+    /// Runs the action of [`script_without_namespaces`] to its end. Returns
+    /// the exit code, stdout and stderr.
+    #[cfg(target_family = "unix")]
+    async fn run_script_without_namespaces(
+        script: &str,
+        output_paths: &[&str],
+        root_action_directory: String,
+    ) -> Result<(i32, String, String), Box<dyn core::error::Error>> {
+        let (_manager, action, slow_store) =
+            script_without_namespaces(script, output_paths, root_action_directory, |duration| {
+                Box::pin(tokio::time::sleep(duration))
+            })
+            .await?;
+        let result = run_action(action).await?;
+        let stdout = slow_store
+            .as_ref()
+            .get_part_unchunked(result.stdout_digest, 0, None)
+            .await?;
+        let stderr = slow_store
+            .as_ref()
+            .get_part_unchunked(result.stderr_digest, 0, None)
+            .await?;
+        Ok((
+            result.exit_code,
+            from_utf8(&stdout)?.to_string(),
+            from_utf8(&stderr)?.to_string(),
+        ))
+    }
+
+    /// `fork()` copies the page tables of the worker, which on a worker with
+    /// a large resident set makes every action start slow and stalls its other
+    /// threads. `posix_spawn()` does not. Only `fork()` runs the handlers of
+    /// `pthread_atfork()`, which tells the two apart without timing anything.
+    /// They count for the whole process, so the check has one of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn action_without_namespaces_starts_without_fork() {
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "tests::start_without_fork_child", "--ignored"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    #[ignore = "run in a process of its own by action_without_namespaces_starts_without_fork"]
+    async fn start_without_fork_child() -> Result<(), Box<dyn core::error::Error>> {
+        use std::os::unix::process::CommandExt;
+
+        static FORK_COUNT: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn before_fork() {
+            FORK_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: The handler only touches an atomic.
+        let result = unsafe { libc::pthread_atfork(Some(before_fork), None, None) };
+        assert_eq!(result, 0, "pthread_atfork failed");
+
+        // Prove the counter sees a fork before relying on it seeing none.
+        let mut forking_command = std::process::Command::new("true");
+        // SAFETY: The hook does nothing.
+        unsafe {
+            forking_command.pre_exec(|| Ok(()));
+        }
+        assert!(forking_command.status()?.success());
+        let forks_before = FORK_COUNT.load(Ordering::SeqCst);
+        assert_eq!(forks_before, 1, "a command with a pre_exec hook forks");
+
+        let root_action_directory = make_temp_path("root_action_directory");
+        let (exit_code, stdout, stderr) = run_script_without_namespaces(
+            // Prints the working directory, the argument, whether the process
+            // leads its own process group, and the initial environment.
+            "#!/bin/sh\n\
+            pwd -P\n\
+            echo \"$1\"\n\
+            read -r stat < /proc/$$/stat\n\
+            set -- ${stat##*) }\n\
+            [ \"$3\" = $$ ] && echo group leader\n\
+            tr '\\0' '\\n' < /proc/$$/environ\n",
+            &[],
+            root_action_directory.clone(),
+        )
+        .await?;
+        assert_eq!(
+            FORK_COUNT.load(Ordering::SeqCst),
+            forks_before,
+            "starting an action without namespaces must not fork the worker"
+        );
+
+        assert_eq!(exit_code, 0, "stderr: {stderr}");
+        let lines: Vec<_> = stdout.lines().collect();
+        let [cwd, argument, group_leader, environment @ ..] = lines.as_slice() else {
+            panic!("unexpected output: {stdout}");
+        };
+        let root = std::fs::canonicalize(&root_action_directory)?;
+        assert!(
+            Path::new(cwd).starts_with(&root) && cwd.ends_with("/work/work"),
+            "unexpected working directory {cwd}, root {}",
+            root.display()
+        );
+        assert_eq!(*argument, "an argument");
+        assert_eq!(*group_leader, "group leader");
+        let path = format!("PATH={}", env::var("PATH")?);
+        let mut names: Vec<_> = environment
+            .iter()
+            .filter_map(|variable| variable.split_once('=').map(|(name, _)| name))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["PATH", "TMPDIR"], "nothing of the worker's own");
+        assert!(environment.contains(&path.as_str()), "{environment:?}");
+        Ok(())
+    }
+
+    /// A timeout and a kill by the scheduler end every process of an action
+    /// that was started without namespaces, where no PID namespace does it.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn timeout_and_kill_without_namespaces_end_all_processes()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use std::io::{BufRead, Read};
+
+        static TIMEOUT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+        for killed_by_scheduler in [false, true] {
+            // Every process of the action holds the pipe open, so its end is
+            // reached when the last of them is gone.
+            let directory = tempfile::TempDir::new()?;
+            let pipe = directory.path().join("pipe");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&pipe)
+                    .status()?
+                    .success()
+            );
+            let script = format!(
+                "#!/bin/sh\nexec 3>'{}'\nsleep 1000 &\necho started >&3\nwait\n",
+                pipe.display()
+            );
+            let (started_tx, started_rx) = oneshot::channel();
+            let (ended_tx, ended_rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                let mut pipe = std::io::BufReader::new(std::fs::File::open(pipe).unwrap());
+                let mut line = String::new();
+                pipe.read_line(&mut line).unwrap();
+                drop(started_tx.send(line));
+                drop(ended_tx.send(pipe.read_to_end(&mut Vec::new())));
+            });
+
+            let (manager, action, _) =
+                script_without_namespaces(&script, &[], make_temp_path("ended_action"), |_| {
+                    Box::pin(TIMEOUT.notified())
+                })
+                .await?;
+            let operation_id = action.get_operation_id().clone();
+            let end = async {
+                assert_eq!(started_rx.await.unwrap(), "started\n");
+                if killed_by_scheduler {
+                    manager.kill_operation(&operation_id).await
+                } else {
+                    TIMEOUT.notify_one();
+                    Ok(())
+                }
+            };
+            let (result, end) = tokio::time::timeout(
+                Duration::from_mins(1),
+                future::join(run_action(action), end),
+            )
+            .await
+            .err_tip(|| format!("killed by the scheduler: {killed_by_scheduler}"))?;
+            end?;
+            let result = result?;
+            assert_ne!(result.exit_code, 0, "{result:?}");
+            assert_eq!(
+                result.error.as_ref().map(|err| err.code) == Some(Code::DeadlineExceeded),
+                !killed_by_scheduler,
+                "{result:?}"
+            );
+            tokio::time::timeout(Duration::from_mins(1), ended_rx)
+                .await
+                .err_tip(|| "a process of the action is still running")???;
+        }
         Ok(())
     }
 }
