@@ -1954,6 +1954,9 @@ async fn relink_evicted_input(
     filesystem_store: Pin<&FilesystemStore>,
     link: &PendingLink,
 ) -> Result<(), Error> {
+    // The blob may be listed still, if something else than an eviction took
+    // its file. It would count as fetched then.
+    filesystem_store.check_file_of_entry(&link.digest).await;
     if link.executable {
         fetch_and_resolve(
             link.digest,

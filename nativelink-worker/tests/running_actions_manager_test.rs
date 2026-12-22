@@ -71,7 +71,7 @@ mod tests {
     use nativelink_store::ac_utils::compute_buf_digest;
     use nativelink_store::ac_utils::{get_and_decode_digest, serialize_and_upload_message};
     use nativelink_store::fast_slow_store::FastSlowStore;
-    use nativelink_store::filesystem_store::FilesystemStore;
+    use nativelink_store::filesystem_store::{FileEntry, FilesystemStore};
     use nativelink_store::memory_store::MemoryStore;
     #[cfg(target_family = "unix")]
     use nativelink_util::action_messages::DirectoryInfo;
@@ -640,6 +640,66 @@ mod tests {
                         if *hash == missing.packed_hash().to_string()
                 ),
                 "{err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A filesystem fast store can list a digest whose content file is gone.
+    /// Materialization must drop that entry, fetch the blob from the slow
+    /// store again and succeed, instead of failing every action that needs it.
+    #[nativelink_test]
+    async fn download_to_directory_refetches_fast_store_entry_without_file()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (fast_store, slow_store, cas_store, _ac_store) = setup_stores().await?;
+        for (id, is_executable) in [(81u8, false), (85u8, true)] {
+            let content = Bytes::from_static(b"input whose fast-store file disappears");
+            let file_digest = DigestInfo::new([id; 32], content.len() as u64);
+            slow_store
+                .update_oneshot(file_digest, content.clone())
+                .await?;
+            let directory = Directory {
+                files: vec![FileNode {
+                    name: "input".into(),
+                    digest: Some(file_digest.into()),
+                    is_executable,
+                    node_properties: None,
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let directory_digest = DigestInfo::new([id + 1; 32], directory.len() as u64);
+            slow_store
+                .update_oneshot(directory_digest, directory.into())
+                .await?;
+
+            // Lose the fast-store file while its map entry stays.
+            cas_store.populate_fast_store(file_digest.into()).await?;
+            let fast_path = fast_store
+                .get_file_entry_for_digest(&file_digest)
+                .await?
+                .get_file_path_locked(|path| async move { Ok(path) })
+                .await?;
+            fs::remove_file(&fast_path).await?;
+            assert!(
+                fast_store.has(file_digest).await?.is_some(),
+                "the fast store must still list the digest"
+            );
+
+            let staged = tempfile::TempDir::new()?;
+            download_to_directory(
+                cas_store.as_ref(),
+                fast_store.as_pin(),
+                &directory_digest,
+                staged.path().to_str().unwrap(),
+            )
+            .await
+            .err_tip(|| format!("executable: {is_executable}"))?;
+            assert_eq!(std::fs::read(staged.path().join("input"))?, content);
+            assert_eq!(
+                fast_store.get_part_unchunked(file_digest, 0, None).await?,
+                content,
+                "the fast store must hold a real file again"
             );
         }
         Ok(())

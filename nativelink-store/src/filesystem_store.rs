@@ -1791,6 +1791,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let source = match created {
             Ok(source) => source,
             Err(err) => {
+                if err.code == Code::NotFound {
+                    self.check_file_of_entry(digest).await;
+                }
                 if self.remove_executable_file(&temp_path).await {
                     self.charge_executable_variant(digest, &file_entry, 0).await;
                 }
@@ -1809,6 +1812,42 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             ));
         }
         Ok(source)
+    }
+
+    /// Removes `entry` after its file was found missing with `err`.
+    ///
+    /// Self-heals: a fast/slow caller re-populates from the slow store, so
+    /// this is a recoverable warn, not a fatal error.
+    async fn remove_entry_without_file(
+        &self,
+        key: &StoreKey<'static>,
+        entry: &Arc<Fe>,
+        err: &Error,
+    ) {
+        warn!(
+            ?err,
+            ?key,
+            "Filesystem store map/disk divergence: removing entry; reader will fall through to slow store",
+        );
+        self.evicting_map
+            .remove_if(key, |map_entry| Arc::ptr_eq(map_entry, entry))
+            .await;
+    }
+
+    /// Removes the entry for `digest` if its file is gone, so that the blob
+    /// counts as missing and is fetched again. For callers that use the path
+    /// of a blob instead of reading it through the store.
+    pub async fn check_file_of_entry(&self, digest: &DigestInfo) {
+        if is_zero_digest(digest) {
+            return;
+        }
+        let key: StoreKey<'static> = digest.into();
+        if let Some(entry) = self.evicting_map.get(&key).await
+            && let Err(err) = entry.read_file_part(0, 0).await
+            && err.code == Code::NotFound
+        {
+            self.remove_entry_without_file(&key, &entry, &err).await;
+        }
     }
 
     /// Charges the entry for `digest` for an executable copy of `bytes`, if it
@@ -2275,17 +2314,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             Err(err) => {
                 // If the file is not found, we need to remove it from the eviction map.
                 if err.code == Code::NotFound {
-                    // Map said the file was present but `open()` hit ENOENT.
-                    // Self-heals: we remove the stale entry below and a
-                    // fast/slow caller re-populates from the slow store, so
-                    // this is a recoverable warn, not a fatal error.
-                    warn!(
-                        ?err,
-                        key = ?owned_key,
-                        "Filesystem store map/disk divergence: removing entry; reader will fall through to slow store",
-                    );
-                    self.evicting_map
-                        .remove_if(&owned_key, |map_entry| Arc::ptr_eq(map_entry, &entry))
+                    self.remove_entry_without_file(&owned_key, &entry, &err)
                         .await;
                 }
                 return Err(err);
