@@ -986,8 +986,34 @@ pub struct TlsConfig {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct HttpServerConfig {
-    /// Interval to send keep-alive pings via HTTP2.
+    /// How many connections this listener serves at the same time. While that
+    /// many are open, a new connection is closed right after it is accepted.
+    /// Must not be 0.
+    ///
+    /// Default: 2048
+    #[serde(
+        default,
+        deserialize_with = "convert_optional_numeric_with_shellexpand"
+    )]
+    pub max_open_connections: Option<u32>,
+
+    /// How many seconds a client has to finish the TLS handshake before its
+    /// connection is closed. Must not be 0.
+    ///
+    /// Default: 10
+    #[serde(
+        default,
+        deserialize_with = "convert_optional_numeric_with_shellexpand",
+        alias = "experimental_tls_handshake_timeout"
+    )]
+    pub tls_handshake_timeout_s: Option<u32>,
+
+    /// Interval to send keep-alive pings via HTTP2. A connection whose client
+    /// does not answer within `experimental_http2_keep_alive_timeout_s` is
+    /// closed.
     /// Note: This is in seconds.
+    ///
+    /// Default: 30
     #[serde(
         default,
         deserialize_with = "convert_optional_numeric_with_shellexpand"
@@ -1027,6 +1053,9 @@ pub struct HttpServerConfig {
     )]
     pub experimental_http2_max_concurrent_streams: Option<u32>,
 
+    /// How many seconds a client has to answer a keep-alive ping.
+    ///
+    /// Default: 10
     #[serde(
         default,
         deserialize_with = "convert_optional_numeric_with_shellexpand",

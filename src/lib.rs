@@ -37,8 +37,9 @@ use hyper_util::rt::tokio::TokioIo;
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use nativelink_config::cas_server::{
-    CasConfig, CasStoreConfig, ConfigProblem, HttpCompressionAlgorithm, ListenerConfig,
-    SchedulerConfig, ServerConfig, Severity, StoreConfig, WithInstanceName, WorkerConfig,
+    CasConfig, CasStoreConfig, ConfigProblem, HttpCompressionAlgorithm, HttpServerConfig,
+    ListenerConfig, SchedulerConfig, ServerConfig, Severity, StoreConfig, WithInstanceName,
+    WorkerConfig,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_scheduler::default_scheduler_factory::scheduler_factory;
@@ -68,7 +69,7 @@ use rustls_pki_types::{CertificateRevocationListDer, PrivateKeyDer};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::select;
 use tokio::sync::oneshot::Sender;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::CertificateDer;
@@ -87,6 +88,48 @@ const DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
 /// Note: This must be kept in sync with the documentation in `AdminConfig::path`.
 const DEFAULT_ADMIN_API_PATH: &str = "/admin";
+
+/// Bounds on what clients can hold open on a listener. Without them, clients
+/// that vanish without closing their connection, or that never finish the TLS
+/// handshake, each keep a socket and a task until the process runs out of
+/// file descriptors. If a default changes, update the documentation in
+/// [`HttpServerConfig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConnectionLimits {
+    max_open: usize,
+    tls_handshake_timeout: Duration,
+    keep_alive_interval: Duration,
+    keep_alive_timeout: Duration,
+}
+
+impl ConnectionLimits {
+    fn from_config(config: &HttpServerConfig) -> Result<Self, Error> {
+        fn nonzero(name: &str, value: Option<u32>, default: u32) -> Result<u32, Error> {
+            match value {
+                Some(0) => Err(make_input_err!("{name} must be greater than 0")),
+                value => Ok(value.unwrap_or(default)),
+            }
+        }
+        let seconds = |value: u32| Duration::from_secs(u64::from(value));
+        Ok(Self {
+            max_open: usize::try_from(nonzero(
+                "max_open_connections",
+                config.max_open_connections,
+                2048,
+            )?)
+            .err_tip(|| "Could not convert max_open_connections")?,
+            tls_handshake_timeout: seconds(nonzero(
+                "tls_handshake_timeout_s",
+                config.tls_handshake_timeout_s,
+                10,
+            )?),
+            keep_alive_interval: seconds(config.http2_keep_alive_interval.unwrap_or(30)),
+            keep_alive_timeout: seconds(
+                config.experimental_http2_keep_alive_timeout_s.unwrap_or(10),
+            ),
+        })
+    }
+}
 
 /// Serves one connection until it ends, or until `go_away` resolves: then
 /// the client is sent GOAWAY, so that it opens its next streams on another
@@ -836,10 +879,12 @@ async fn construct_server(
         let tcp_nodelay = http_config.tcp_nodelay;
         let drain_timeout = Duration::from_secs(http_config.shutdown_drain_timeout_s);
         let http_config = &http_config.advanced_http;
-        if let Some(value) = http_config.http2_keep_alive_interval {
-            http.http2()
-                .keep_alive_interval(Duration::from_secs(u64::from(value)));
-        }
+        let limits = ConnectionLimits::from_config(http_config)
+            .err_tip(|| format!("In the listener for '{socket_addr}'"))?;
+        let open_connections = Arc::new(Semaphore::new(limits.max_open));
+        http.http2()
+            .keep_alive_interval(limits.keep_alive_interval)
+            .keep_alive_timeout(limits.keep_alive_timeout);
 
         if let Some(value) = http_config.experimental_http2_max_pending_accept_reset_streams {
             http.http2()
@@ -861,10 +906,6 @@ async fn construct_server(
         }
         if let Some(value) = http_config.experimental_http2_max_concurrent_streams {
             http.http2().max_concurrent_streams(value);
-        }
-        if let Some(value) = http_config.experimental_http2_keep_alive_timeout_s {
-            http.http2()
-                .keep_alive_timeout(Duration::from_secs(u64::from(value)));
         }
         if let Some(value) = http_config.experimental_http2_max_send_buf_size {
             http.http2().max_send_buf_size(
@@ -899,6 +940,18 @@ async fn construct_server(
                     accept_result = accept_tcp_connection(&tcp_listener, tcp_nodelay) => {
                         match accept_result {
                             Ok((tcp_stream, remote_addr)) => {
+                                let Ok(connection_permit) =
+                                    Arc::clone(&open_connections).try_acquire_owned()
+                                else {
+                                    warn!(
+                                        target: "nativelink::services",
+                                        ?remote_addr,
+                                        ?bound_addr,
+                                        max_open_connections = limits.max_open,
+                                        "Rejected connection because listener connection limit is reached"
+                                    );
+                                    continue;
+                                };
                                 info!(
                                     target: "nativelink::services",
                                     ?remote_addr,
@@ -918,10 +971,25 @@ async fn construct_server(
                                         remote_addr = %remote_addr,
                                         socket_addr = %bound_addr,
                                     ).in_scope(|| async move {
+                                        let _connection_permit = connection_permit;
                                         let connected_at = std::time::Instant::now();
                                         let go_away = async { drop(go_away_rx.changed().await) };
                                         let (served, went_away) = if let Some(tls_acceptor) = maybe_tls_acceptor {
-                                            match tls_acceptor.accept(tcp_stream).await {
+                                            let handshake = timeout(
+                                                limits.tls_handshake_timeout,
+                                                tls_acceptor.accept(tcp_stream),
+                                            );
+                                            let Ok(accepted) = handshake.await else {
+                                                warn!(
+                                                    target: "nativelink::services",
+                                                    ?remote_addr,
+                                                    ?bound_addr,
+                                                    timeout = ?limits.tls_handshake_timeout,
+                                                    "Timed out accepting tls stream"
+                                                );
+                                                return;
+                                            };
+                                            match accepted {
                                                 Ok(tls_stream) => serve_until_told_to_go_away(
                                                     http.serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(svc)),
                                                     auto::Connection::graceful_shutdown,
@@ -1139,6 +1207,7 @@ mod tests {
         QueryWriteStatusRequest, ReadRequest, WriteRequest, WriteResponse,
     };
     use nativelink_util::shutdown_guard::Priority;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -1250,6 +1319,147 @@ mod tests {
             },
         });
 
+        Ok(())
+    }
+
+    /// Starts a health listener with `advanced_http` and returns its port.
+    async fn serve_health(
+        advanced_http: &str,
+        shutdown_tx: &broadcast::Sender<ShutdownGuard>,
+    ) -> Result<u16, Error> {
+        let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{ stores: [], servers: [{{
+                listener: {{ http: {{
+                    socket_address: "127.0.0.1:0",
+                    advanced_http: {{ {advanced_http} }},
+                }} }},
+                services: {{ health: {{}} }},
+            }}] }}"#
+        ))?;
+        let server = build_server(config, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+        let port = server.bound_addresses[0].port();
+        drop(background_spawn!(
+            "server",
+            try_join_all(server.root_futures)
+        ));
+        Ok(port)
+    }
+
+    /// Sends one health request on `client` and returns whether it was
+    /// answered. The connection stays open.
+    async fn health_answered(client: &mut TcpStream) -> bool {
+        const REQUEST: &[u8] = b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let mut status = [0u8; 12];
+        client.write_all(REQUEST).await.is_ok()
+            && client.read_exact(&mut status).await.is_ok()
+            && status == *b"HTTP/1.1 200"
+    }
+
+    #[nativelink_test]
+    async fn connections_over_the_limit_are_closed_until_one_ends() -> Result<(), Error> {
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = serve_health("max_open_connections: 2", &shutdown_tx).await?;
+        let connect = || TcpStream::connect(("127.0.0.1", port));
+
+        let mut first = connect().await?;
+        let mut second = connect().await?;
+        assert!(health_answered(&mut first).await);
+        assert!(health_answered(&mut second).await);
+        let mut third = connect().await?;
+        assert!(!health_answered(&mut third).await, "the limit is 2");
+        assert!(logs_contain(
+            "Rejected connection because listener connection limit is reached"
+        ));
+        assert!(
+            timeout(Duration::from_secs(10), first.read(&mut [0u8; 1024]))
+                .await
+                .is_ok_and(|read| read.is_ok_and(|size| size > 0)),
+            "the open connections are left alone"
+        );
+
+        drop(second);
+        // The server learns of the close on its own time.
+        timeout(Duration::from_secs(30), async {
+            while !health_answered(&mut connect().await?).await {
+                tokio::task::yield_now().await;
+            }
+            Ok::<(), Error>(())
+        })
+        .await
+        .err_tip(|| "an ended connection did not make room")??;
+        Ok(())
+    }
+
+    /// Waits until the server closes the connection, and returns how long that
+    /// took on the paused clock. That clock would run ahead of a socket, so
+    /// the client reads on a thread of its own. The minute there is real time,
+    /// for a server that never closes.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the clock stands still while a blocking task of the runtime runs"
+    )]
+    async fn time_until_closed(client: TcpStream) -> Result<Duration, Error> {
+        let start = tokio::time::Instant::now();
+        let mut client = client.into_std()?;
+        client.set_nonblocking(false)?;
+        client.set_read_timeout(Some(Duration::from_mins(1)))?;
+        let (closed_tx, closed_rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let read = std::io::copy(&mut client, &mut std::io::sink());
+            drop(closed_tx.send(match read {
+                Err(err) if err.kind() != std::io::ErrorKind::ConnectionReset => {
+                    Err(Error::from(err).append("the server kept the connection"))
+                }
+                _ => Ok(()),
+            }));
+        });
+        closed_rx.await.unwrap()?;
+        Ok(start.elapsed())
+    }
+
+    /// An HTTP/2 client that stops answering, as one does whose host is gone,
+    /// is let go. Once the connection is set up the clock is paused, so that
+    /// the default interval and timeout pass at once.
+    #[nativelink_test]
+    async fn silent_http2_client_is_closed_by_default() -> Result<(), Error> {
+        const PREFACE_AND_EMPTY_SETTINGS: &[u8] =
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(1);
+        let port = serve_health("", &shutdown_tx).await?;
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await?;
+        client.write_all(PREFACE_AND_EMPTY_SETTINGS).await?;
+        client.read_u8().await?;
+        tokio::time::pause();
+        let time = time_until_closed(client).await?;
+        assert!(time <= Duration::from_mins(1), "{time:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn connection_limits_have_defaults_and_refuse_zero() -> Result<(), Error> {
+        assert_eq!(
+            ConnectionLimits::from_config(&HttpServerConfig::default())?,
+            ConnectionLimits {
+                max_open: 2048,
+                tls_handshake_timeout: Duration::from_secs(10),
+                keep_alive_interval: Duration::from_secs(30),
+                keep_alive_timeout: Duration::from_secs(10),
+            }
+        );
+        for config in [
+            HttpServerConfig {
+                max_open_connections: Some(0),
+                ..Default::default()
+            },
+            HttpServerConfig {
+                tls_handshake_timeout_s: Some(0),
+                ..Default::default()
+            },
+        ] {
+            let err = ConnectionLimits::from_config(&config).expect_err("0 would serve nobody");
+            assert_eq!(err.code, Code::InvalidArgument);
+        }
         Ok(())
     }
 
@@ -2298,6 +2508,20 @@ mod tests {
                     "{name}"
                 );
             }
+            Ok(())
+        }
+
+        /// A client that connects and never starts the TLS handshake is let
+        /// go. The clock is paused, so the default limit passes at once.
+        #[nativelink_test(start_paused = true)]
+        async fn stalled_tls_handshake_is_closed_by_default() -> Result<(), Error> {
+            let pki = Pki::new("stalled-handshake");
+            let server = pki.issue("server", &pki.root, &server_params());
+            let (port, _running) = pki.serve(&server, None).await?;
+            let client = TcpStream::connect(("127.0.0.1", port)).await?;
+            let time = time_until_closed(client).await?;
+            assert!(time <= Duration::from_mins(1), "{time:?}");
+            assert!(logs_contain("Timed out accepting tls stream"));
             Ok(())
         }
     }
