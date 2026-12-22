@@ -27,6 +27,8 @@ mod tests {
     use std::io::{Cursor, Write};
     #[cfg(target_family = "unix")]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
     use std::path::PathBuf;
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -5212,6 +5214,216 @@ done
             .map_err(|_| make_input_err!("finish did not return"))?;
         assert_eq!(peak_memory_kb, 771, "peak from the scan before the timeout");
         assert_eq!(sampler.final_sample_timeouts(), 1);
+        Ok(())
+    }
+
+    /// Number of times this process called `fork()`. `posix_spawn()` does not
+    /// run `pthread_atfork` handlers, so this tells the two apart without
+    /// measuring time.
+    #[cfg(target_os = "linux")]
+    static FORK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(target_os = "linux")]
+    fn count_forks() {
+        extern "C" fn before_fork() {
+            FORK_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            // SAFETY: The handler only touches an atomic.
+            let result = unsafe { libc::pthread_atfork(Some(before_fork), None, None) };
+            assert_eq!(result, 0, "pthread_atfork failed");
+        });
+    }
+
+    /// Runs `script` as the executable `tool` in the directory `work` without
+    /// namespaces. Returns the exit code, stdout and stderr.
+    #[cfg(target_os = "linux")]
+    async fn run_script_without_namespaces(
+        script: &'static str,
+        root_action_directory: String,
+    ) -> Result<(i32, String, String), Box<dyn core::error::Error>> {
+        const WORKER_ID: &str = "foo_worker_id";
+
+        let (_, slow_store, cas_store, ac_store) = setup_stores().await?;
+        fs::create_dir_all(&root_action_directory).await?;
+        let running_actions_manager =
+            Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+                root_action_directory,
+                execution_configuration: ExecutionConfiguration::default(),
+                cas_store: cas_store.clone(),
+                ac_store: Some(Store::new(ac_store.clone())),
+                historical_store: Store::new(cas_store.clone()),
+                upload_action_result_config: &UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
+                max_action_timeout: Duration::MAX,
+                max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
+                timeout_handled_externally: false,
+                directory_cache: None,
+                input_materialization_max_concurrency: 0,
+                use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+            })?);
+
+        let script_digest =
+            compute_buf_digest(script.as_bytes(), &mut DigestHasherFunc::Sha256.hasher());
+        cas_store
+            .as_ref()
+            .update_oneshot(script_digest, Bytes::from_static(script.as_bytes()))
+            .await?;
+        let work_digest = serialize_and_upload_message(
+            &Directory {
+                files: vec![FileNode {
+                    name: "tool".to_string(),
+                    digest: Some(script_digest.into()),
+                    is_executable: true,
+                    node_properties: None,
+                }],
+                ..Default::default()
+            },
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_root_digest = serialize_and_upload_message(
+            &Directory {
+                directories: vec![DirectoryNode {
+                    name: "work".to_string(),
+                    digest: Some(work_digest.into()),
+                }],
+                ..Default::default()
+            },
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let command_digest = serialize_and_upload_message(
+            &Command {
+                arguments: vec!["./tool".to_string(), "an argument".to_string()],
+                working_directory: "work".to_string(),
+                environment_variables: vec![EnvironmentVariable {
+                    name: "PATH".to_string(),
+                    value: env::var("PATH")?,
+                }],
+                ..Default::default()
+            },
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action_digest = serialize_and_upload_message(
+            &Action {
+                command_digest: Some(command_digest.into()),
+                input_root_digest: Some(input_root_digest.into()),
+                ..Default::default()
+            },
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+
+        let action = running_actions_manager
+            .create_and_add_action(
+                WORKER_ID.to_string(),
+                StartExecute {
+                    execute_request: Some(ExecuteRequest {
+                        action_digest: Some(action_digest.into()),
+                        ..Default::default()
+                    }),
+                    operation_id: OperationId::default().to_string(),
+                    queued_timestamp: None,
+                    platform: None,
+                    worker_id: WORKER_ID.to_string(),
+                },
+            )
+            .await?;
+        let result = run_action(action).await?;
+        let stdout = slow_store
+            .as_ref()
+            .get_part_unchunked(result.stdout_digest, 0, None)
+            .await?;
+        let stderr = slow_store
+            .as_ref()
+            .get_part_unchunked(result.stderr_digest, 0, None)
+            .await?;
+        Ok((
+            result.exit_code,
+            from_utf8(&stdout)?.to_string(),
+            from_utf8(&stderr)?.to_string(),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn action_without_namespaces_starts_without_fork()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use std::os::unix::process::CommandExt;
+
+        count_forks();
+
+        // Prove the counter sees a fork before relying on it seeing none.
+        let forks_before = FORK_COUNT.load(Ordering::SeqCst);
+        let mut forking_command = std::process::Command::new("true");
+        // SAFETY: The hook does nothing.
+        unsafe {
+            forking_command.pre_exec(|| Ok(()));
+        }
+        assert!(forking_command.status()?.success());
+        assert_eq!(
+            FORK_COUNT.load(Ordering::SeqCst),
+            forks_before + 1,
+            "a command with a pre_exec hook should fork"
+        );
+
+        let root_action_directory = make_temp_path("root_action_directory");
+        let forks_before = FORK_COUNT.load(Ordering::SeqCst);
+        let (exit_code, stdout, stderr) = run_script_without_namespaces(
+            // Prints the working directory, the argument, whether the process
+            // leads its own process group, and the initial environment.
+            "#!/bin/sh\n\
+            pwd -P\n\
+            echo \"$1\"\n\
+            read -r stat < /proc/$$/stat\n\
+            set -- ${stat##*) }\n\
+            [ \"$3\" = $$ ] && echo group leader\n\
+            tr '\\0' '\\n' < /proc/$$/environ\n",
+            root_action_directory.clone(),
+        )
+        .await?;
+        assert_eq!(
+            FORK_COUNT.load(Ordering::SeqCst) - forks_before,
+            0,
+            "starting an action without namespaces should not fork the worker"
+        );
+
+        assert_eq!(exit_code, 0, "stderr: {stderr}");
+        let lines: Vec<_> = stdout.lines().collect();
+        let [cwd, argument, group_leader, environment @ ..] = lines.as_slice() else {
+            panic!("unexpected output: {stdout}");
+        };
+        let root = std::fs::canonicalize(&root_action_directory)?;
+        assert!(
+            Path::new(cwd).starts_with(&root) && cwd.ends_with("/work/work"),
+            "unexpected working directory {cwd}, root {}",
+            root.display()
+        );
+        assert_eq!(*argument, "an argument");
+        assert_eq!(*group_leader, "group leader");
+        assert_eq!(environment, [format!("PATH={}", env::var("PATH")?)]);
+        Ok(())
+    }
+
+    /// glibc runs a text file with no interpreter line through /bin/sh when it
+    /// is started with `execvp()`, but not with `posix_spawnp()`.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[nativelink_test]
+    async fn action_without_interpreter_line_runs() -> Result<(), Box<dyn core::error::Error>> {
+        let (exit_code, stdout, stderr) =
+            run_script_without_namespaces("echo \"$1\"\n", make_temp_path("root_action_directory"))
+                .await?;
+        assert_eq!(exit_code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "an argument\n");
         Ok(())
     }
 }

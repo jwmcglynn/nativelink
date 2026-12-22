@@ -2318,23 +2318,31 @@ impl RunningActionImpl {
         #[cfg(target_os = "linux")]
         {
             let use_namespaces = self.running_actions_manager.use_namespaces;
-            let root_action_directory =
-                std::ffi::CString::new(self.running_actions_manager.root_action_directory.clone())
-                    .err_tip(|| "In RunningActionImpl::inner_execute()")?;
-            let action_directory = std::ffi::CString::new(self.action_directory.clone())
+            // Only install the hook when it has work to do. Any `pre_exec`
+            // closure, even one that does nothing, makes the standard library
+            // start the child with fork() instead of posix_spawn(). fork()
+            // copies this process's page tables while holding its memory map
+            // lock, so on a worker with a large resident set every action start
+            // is slow and stalls page faults on all other threads.
+            if !matches!(use_namespaces, UseNamespaces::No) {
+                let root_action_directory = std::ffi::CString::new(
+                    self.running_actions_manager.root_action_directory.clone(),
+                )
                 .err_tip(|| "In RunningActionImpl::inner_execute()")?;
+                let action_directory = std::ffi::CString::new(self.action_directory.clone())
+                    .err_tip(|| "In RunningActionImpl::inner_execute()")?;
 
-            // SAFETY: This function is specifically designed to operate in a async-signal-safe
-            // environment.
-            unsafe {
-                command_builder.pre_exec(move || match use_namespaces {
-                    UseNamespaces::No => Ok(()),
-                    _ => crate::namespace_utils::configure_namespace(
-                        matches!(use_namespaces, UseNamespaces::YesAndMount),
-                        &root_action_directory,
-                        &action_directory,
-                    ),
-                });
+                // SAFETY: This function is specifically designed to operate in a async-signal-safe
+                // environment.
+                unsafe {
+                    command_builder.pre_exec(move || {
+                        crate::namespace_utils::configure_namespace(
+                            matches!(use_namespaces, UseNamespaces::YesAndMount),
+                            &root_action_directory,
+                            &action_directory,
+                        )
+                    });
+                }
             }
 
             // Run the action as its own process-group leader (pgid == child
@@ -2345,9 +2353,29 @@ impl RunningActionImpl {
             command_builder.process_group(0);
         }
 
-        let mut child_process = command_builder
-            .spawn()
-            .err_tip(|| format!("Could not execute command {args:?}"))?;
+        let spawn_result = command_builder.spawn();
+        // glibc's execvp(), used after fork(), runs an executable text file that
+        // has no `#!` line with /bin/sh. posix_spawnp() fails with ENOEXEC
+        // instead, so start such a program the fork() way.
+        #[cfg(target_os = "linux")]
+        let spawn_result = match spawn_result {
+            Err(err)
+                if err.raw_os_error() == Some(libc::ENOEXEC)
+                    && matches!(
+                        self.running_actions_manager.use_namespaces,
+                        UseNamespaces::No
+                    ) =>
+            {
+                // SAFETY: The hook does nothing, it only selects fork().
+                unsafe {
+                    command_builder.pre_exec(|| Ok(()));
+                }
+                command_builder.spawn()
+            }
+            spawn_result => spawn_result,
+        };
+        let mut child_process =
+            spawn_result.err_tip(|| format!("Could not execute command {args:?}"))?;
         let mut stdout_reader = child_process
             .stdout
             .take()
