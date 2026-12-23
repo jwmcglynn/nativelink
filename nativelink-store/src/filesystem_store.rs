@@ -152,6 +152,10 @@ pub struct SharedContext {
     /// could not be deleted yet.
     #[metric(help = "Number of files that could not be deleted yet")]
     unreclaimed_files: AtomicU64,
+    /// Keeps the shared lock of [`lock_content_directory`] while any part of
+    /// the store is in use.
+    #[cfg(unix)]
+    _content_lock: std::fs::File,
 }
 
 impl SharedContext {
@@ -1054,6 +1058,29 @@ async fn add_files_to_cache<Fe: FileEntry>(
     )?))
 }
 
+/// Takes a shared lock (`flock`) on the content directory itself. A program
+/// that rearranges the files of a store takes the exclusive lock, so it cannot
+/// run while a store is open, and no store opens while it runs.
+#[cfg(unix)]
+fn lock_content_directory(content_path: &str) -> Result<std::fs::File, Error> {
+    let directory = std::fs::File::open(content_path)
+        .err_tip(|| format!("Failed to open {content_path} to lock it"))?;
+    match directory.try_lock_shared() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(make_err!(
+                Code::FailedPrecondition,
+                "Another program has locked the content directory {content_path}"
+            ));
+        }
+        // Not every filesystem has locks.
+        Err(std::fs::TryLockError::Error(err)) => {
+            warn!(%content_path, ?err, "Failed to lock the content directory");
+        }
+    }
+    Ok(directory)
+}
+
 /// Deletes what an earlier run left in the temp directory. Nothing counts those
 /// files against `max_bytes`, so a writable store does not open if one of them
 /// stays.
@@ -1347,17 +1374,28 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let eviction_policy = spec.eviction_policy.as_ref().unwrap_or(&empty_policy);
         let evicting_map = Arc::new(EvictingMap::new(eviction_policy, now));
 
-        let shared_context = Arc::new(SharedContext {
-            active_drop_spawns: AtomicU64::new(0),
-            temp_path: spec.temp_path.clone(),
-            content_path: spec.content_path.clone(),
-            unreclaimed_files: AtomicU64::new(0),
-        });
+        // Before anything below it changes.
+        #[cfg(unix)]
+        let content_lock = {
+            fs::create_dir_all(&spec.content_path)
+                .await
+                .err_tip(|| format!("Failed to create directory {}", spec.content_path))?;
+            lock_content_directory(&spec.content_path)?
+        };
 
         // Create the generation-aware temp and content directories.
 
         let temp_dirs_writable = create_subdirs(&spec.temp_path).await?;
         let content_dirs_writable = create_subdirs(&spec.content_path).await?;
+
+        let shared_context = Arc::new(SharedContext {
+            active_drop_spawns: AtomicU64::new(0),
+            temp_path: spec.temp_path.clone(),
+            content_path: spec.content_path.clone(),
+            unreclaimed_files: AtomicU64::new(0),
+            #[cfg(unix)]
+            _content_lock: content_lock,
+        });
         // Nothing to migrate into; skip the scan rather than warn per file.
         let migrate = temp_dirs_writable && content_dirs_writable;
 
