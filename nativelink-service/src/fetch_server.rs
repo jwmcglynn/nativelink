@@ -48,6 +48,27 @@ use tracing::{Instrument, Level, error_span, info, instrument};
 
 use crate::remote_asset_proto::{RemoteAssetArtifact, RemoteAssetQuery};
 
+/// Whether the log may show this request: no user info, query or fragment in a URI, and only
+/// qualifiers that identify the content. Others can be request headers.
+fn is_public(request: &FetchBlobRequest) -> bool {
+    let plain_uri = |uri: &str| {
+        reqwest::Url::parse(uri).is_ok_and(|uri| {
+            matches!(uri.scheme(), "http" | "https")
+                && uri.username().is_empty()
+                && uri.password().is_none()
+                && uri.query().is_none()
+                && uri.fragment().is_none()
+        })
+    };
+    request.uris.iter().all(|uri| plain_uri(uri))
+        && request.qualifiers.iter().all(|q| match q.name.as_str() {
+            "checksum.sri" => true,
+            // By default the URIs of the rule that asks, separated by spaces.
+            "bazel.canonical_id" => q.value.split_whitespace().all(plain_uri),
+            _ => false,
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct FetchStoreInfo {
     store: Store,
@@ -618,6 +639,10 @@ impl Fetch for FetchServer {
         grpc_request: Request<FetchBlobRequest>,
     ) -> Result<Response<FetchBlobResponse>, Status> {
         let request = grpc_request.into_inner();
+        // Tools that fill the cache read the wanted assets from this line.
+        if is_public(&request) {
+            info!(?request, "Fetch blob");
+        }
         let digest_function = request.digest_function;
         let span = error_span!("fetch_server_fetch_blob");
         self.inner_fetch_blob(request)

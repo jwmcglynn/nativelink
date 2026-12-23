@@ -1366,6 +1366,53 @@ fn configured_default_digest_is_not_forced_to_sha256() {
 }
 
 #[nativelink_test]
+async fn fetch_log_names_a_public_request() {
+    let (server, _stores, _cas) = downloader_server(downloader_config()).await;
+    let qualifier = |name: &str, value: &str| Qualifier {
+        name: name.into(),
+        value: value.into(),
+    };
+    let public = "https://example.test/@scope/a.tgz";
+    let ids = format!("{public} https://mirror.test/a.tgz");
+    let secrets = [
+        ("https://secret-marker@a.test/a", "checksum.sri", "x"),
+        ("https:///u:secret-marker@a.test/a", "checksum.sri", "x"),
+        ("https://:secret-marker@a.test/a", "checksum.sri", "x"),
+        ("user:secret-marker@a.test/a", "checksum.sri", "x"),
+        ("https://a.test/a?t=secret-marker", "checksum.sri", "x"),
+        ("https://a.test/a#secret-marker", "checksum.sri", "x"),
+        (public, "http_header:Authorization", "secret-marker"),
+        (public, "bazel.auth_headers", "secret-marker"),
+        (
+            public,
+            "bazel.canonical_id",
+            "https://a.test/?secret-marker",
+        ),
+        (public, "bazel.canonical_id", "secret-marker"),
+        (public, "bazel.canonical_id", "token:secret-marker"),
+    ];
+    for (uri, name, value) in secrets {
+        let mut request = fetch_request(uri);
+        request.qualifiers = vec![qualifier(name, value)];
+        // The malformed checksum ends each request before any download.
+        request.qualifiers.push(qualifier("checksum.sri", "x"));
+        server.fetch_blob(Request::new(request)).await.unwrap_err();
+    }
+    assert!(!logs_contain("Fetch blob"));
+    assert!(!logs_contain("secret-marker"));
+
+    let mut request = fetch_request(public);
+    request.qualifiers = vec![
+        qualifier("checksum.sri", "x"),
+        qualifier("bazel.canonical_id", &ids),
+    ];
+    server.fetch_blob(Request::new(request)).await.unwrap_err();
+    assert!(logs_contain(&format!(
+        r#"uris: ["{public}"], qualifiers: [Qualifier {{ name: "checksum.sri", value: "x" }}, Qualifier {{ name: "bazel.canonical_id", value: "{ids}" }}]"#
+    )));
+}
+
+#[nativelink_test]
 async fn fetch_logs_do_not_include_uri_or_qualifier_credentials() {
     let markers = [
         "fetch-user-marker",
