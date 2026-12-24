@@ -127,7 +127,21 @@ pub fn init_stderr_tracing() {
     drop(registry().with(layer).try_init());
 }
 
+/// The OpenTelemetry specification's variable that turns the whole SDK off.
+/// `opentelemetry_sdk` 0.32 does not read it, so it is read here.
+pub const OTEL_SDK_DISABLED: &str = "OTEL_SDK_DISABLED";
+
+/// Whether [`OTEL_SDK_DISABLED`] is set. As the specification says, only
+/// `true` counts, in any case, and every other value leaves the SDK on.
+fn otel_sdk_disabled() -> bool {
+    env::var(OTEL_SDK_DISABLED).is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
 /// Initialize tracing with OpenTelemetry support.
+///
+/// With [`OTEL_SDK_DISABLED`] set to `true` only the local log is set up: no
+/// exporter, processor or metric reader is built, and nothing connects to a
+/// collector. Baggage and trace context are propagated either way.
 ///
 /// # Errors
 ///
@@ -138,6 +152,14 @@ pub async fn init_tracing() -> Result<(), Error> {
 
     if INITIALIZED.get().is_some() {
         return Err(make_err!(Code::Internal, "Logging already initialized"));
+    }
+
+    init_propagator();
+
+    if otel_sdk_disabled() {
+        registry().with(tracing_stdout_layer()).init();
+        INITIALIZED.set(()).unwrap_or(());
+        return Ok(());
     }
 
     // We currently use a UUIDv4 for "service.instance.id" as per:
@@ -151,8 +173,6 @@ pub async fn init_tracing() -> Result<(), Error> {
             Uuid::new_v4().to_string(),
         ))
         .build();
-
-    init_propagator();
 
     let channels = load_balanced_channels().await?;
 

@@ -134,6 +134,7 @@ rust_test_suite(
         "tests/retry_test.rs",
         "tests/shutdown_guard_test.rs",
         "tests/store_trait_test.rs",
+        "tests/telemetry_disabled_test.rs",
         "tests/telemetry_long_lived_span_test.rs",
         "tests/telemetry_test.rs",
         "tests/tls_utils_test.rs",
