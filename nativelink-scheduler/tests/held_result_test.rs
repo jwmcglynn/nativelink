@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use mock_instant::thread_local::MockClock;
 use nativelink_config::schedulers::WorkerAllocationStrategy;
 use nativelink_error::{Code, Error, make_err};
@@ -46,7 +46,8 @@ use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, W
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::operation_state_manager::{
-    ClientStateManager, MatchingEngineStateManager, UpdateOperationType, WorkerStateManager,
+    ClientStateManager, MatchingEngineStateManager, OperationFilter, OperationStageFlags,
+    UpdateOperationType, WorkerStateManager,
 };
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::PlatformProperties;
@@ -58,6 +59,7 @@ mod utils {
 }
 
 const NOW: u64 = 10_000;
+const WORKER_TIMEOUT_S: u64 = 10;
 
 #[derive(MetricsComponent)]
 struct GatedStateManager {
@@ -182,6 +184,207 @@ async fn cancelling_a_completion_write_keeps_its_result_for_the_sweep() -> Resul
     Ok(())
 }
 
+/// A worker's messages are processed one after the other, and its keepalives
+/// keep it in the pool meanwhile. A write that never ends must not stop them
+/// for good: it counts as refused, and the worker goes on.
+#[nativelink_test]
+async fn a_result_write_that_hangs_is_given_up_after_the_worker_timeout() -> Result<(), Error> {
+    let manager = gated_state_manager();
+    let f = fixture_with_state_manager(manager.clone()).await?;
+    f.dispatch_to(&f.first).await?;
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let written = tokio::time::timeout(
+        Duration::from_hours(1),
+        f.scheduler
+            .update_action(&f.first, &f.operation_id, completed()),
+    )
+    .await
+    .expect("a write that hangs must not block the worker's next message");
+    assert_eq!(written.unwrap_err().code, Code::DeadlineExceeded);
+    assert_eq!(started.elapsed().as_secs(), WORKER_TIMEOUT_S);
+    // The sweep writes the result, so the action is not run again, and the
+    // worker is still there.
+    assert!(matches!(
+        f.on_worker(&f.first).await,
+        Some(OnWorker::ResultHeld(_))
+    ));
+    f.scheduler
+        .settle_held_result(&f.first, &f.operation_id, true)
+        .await;
+    assert!(matches!(
+        f.on_worker(&f.first).await,
+        Some(OnWorker::NotRunning)
+    ));
+    Ok(())
+}
+
+/// A write that is given up can have stored the result already, or not. Either
+/// way the client sees one completion with the worker's result, and a second
+/// write of it changes nothing.
+#[nativelink_test]
+async fn a_write_that_is_given_up_completes_the_action_once() -> Result<(), Error> {
+    #[derive(MetricsComponent)]
+    struct HangingForwarder {
+        inner: Arc<dyn WorkerStateManager>,
+        stores_first: bool,
+    }
+
+    #[async_trait]
+    impl WorkerStateManager for HangingForwarder {
+        async fn update_operation(
+            &self,
+            operation_id: &OperationId,
+            worker_id: &WorkerId,
+            update: UpdateOperationType,
+        ) -> Result<(), Error> {
+            if self.stores_first {
+                self.inner
+                    .update_operation(operation_id, worker_id, update)
+                    .await?;
+            }
+            futures::future::pending().await
+        }
+
+        async fn is_executing_on_worker(
+            &self,
+            operation_id: &OperationId,
+            worker_id: &WorkerId,
+        ) -> Result<bool, Error> {
+            self.inner
+                .is_executing_on_worker(operation_id, worker_id)
+                .await
+        }
+    }
+
+    tokio::time::pause();
+    for stores_first in [true, false] {
+        MockClock::set_time(Duration::from_secs(NOW));
+        let task_notify = Arc::new(Notify::new());
+        let state_manager = SimpleSchedulerStateManager::new(
+            2,
+            Duration::from_mins(10),
+            Duration::from_mins(10),
+            Duration::ZERO,
+            memory_awaited_action_db_factory(0, &task_notify, MockInstantWrapped::default),
+            MockInstantWrapped::default,
+            None,
+        );
+        let mut f = fixture_with_state_manager(Arc::new(HangingForwarder {
+            inner: state_manager.clone(),
+            stores_first,
+        }))
+        .await?;
+        let mut client = state_manager
+            .add_action(
+                OperationId::default(),
+                make_base_action_info(
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(NOW),
+                    DigestInfo::new([1u8; 32], 1),
+                ),
+            )
+            .await?;
+        // The client knows the operation under an id of its own.
+        let queued = OperationFilter {
+            stages: OperationStageFlags::Queued,
+            ..OperationFilter::default()
+        };
+        let operation = MatchingEngineStateManager::filter_operations(&*state_manager, queued)
+            .await?
+            .next()
+            .await
+            .expect("the queued action");
+        f.operation_id = operation.as_state().await?.0.client_operation_id.clone();
+        state_manager
+            .assign_operation(&f.operation_id, Ok(&f.first))
+            .await?;
+        f.dispatch_to(&f.first).await?;
+        assert_eq!(client.changed().await?.0.stage, ActionStage::Executing);
+
+        let stage = ActionStage::Completed(ActionResult {
+            exit_code: 7,
+            ..ActionResult::default()
+        });
+        let result = UpdateOperationType::UpdateWithActionStage(stage.clone());
+        let given_up = f
+            .scheduler
+            .update_action(&f.first, &f.operation_id, result.clone())
+            .await;
+        assert_eq!(given_up.unwrap_err().code, Code::DeadlineExceeded);
+        // One line for an alert to look for, with the worker and the action.
+        let logged = format!(
+            "Failed to update_operation on update_action operation_id={} worker_id={:?}",
+            f.operation_id, f.first
+        );
+        assert!(logs_contain(&logged), "not logged: {logged}");
+        assert!(logs_contain("did not end within 10s"));
+
+        let mut completions = Vec::new();
+        if stores_first {
+            completions.push(client.changed().await?.0.stage.clone());
+        }
+        MockClock::advance(Duration::from_secs(30));
+        let scheduler = f.scheduler.clone();
+        let report = state_manager
+            .sweep_executing_actions(
+                &move |worker_id, operation_id| {
+                    let scheduler = scheduler.clone();
+                    async move { scheduler.running_on_worker(&worker_id, &operation_id).await }
+                        .boxed()
+                },
+                &mut HashMap::new(),
+                Duration::from_secs(10),
+            )
+            .await?;
+        // A result that was stored is not written again.
+        assert_eq!(report.results_written.len(), usize::from(!stores_first));
+        assert_eq!((report.requeued, report.failed), (0, 0));
+        if !stores_first {
+            completions.push(client.changed().await?.0.stage.clone());
+        }
+        assert_eq!(completions, core::slice::from_ref(&stage));
+
+        // Not even by a sweep that had read the record before it was stored.
+        state_manager
+            .update_operation(&f.operation_id, &f.first, result)
+            .await
+            .expect_err("a completed action takes no second result");
+        assert!(client.changed().now_or_never().is_none());
+        assert_eq!(client.as_state().await?.0.stage, stage);
+    }
+    Ok(())
+}
+
+/// Each write has the whole time: slow ones that end, one after the other,
+/// may take longer than that together.
+#[nativelink_test]
+async fn slow_result_writes_that_end_are_not_given_up() -> Result<(), Error> {
+    let manager = gated_state_manager();
+    let mut f = fixture_with_state_manager(manager.clone()).await?;
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    for _ in 0..3 {
+        f.operation_id = OperationId::default();
+        f.dispatch_to(&f.first).await?;
+        let store = async {
+            tokio::time::sleep(Duration::from_secs(WORKER_TIMEOUT_S - 1)).await;
+            manager.release.add_permits(1);
+        };
+        let (written, ()) = futures::join!(
+            f.scheduler
+                .update_action(&f.first, &f.operation_id, completed()),
+            store
+        );
+        written?;
+        assert!(matches!(
+            f.on_worker(&f.first).await,
+            Some(OnWorker::NotRunning)
+        ));
+    }
+    assert!(started.elapsed().as_secs() > 2 * WORKER_TIMEOUT_S);
+    Ok(())
+}
+
 /// Refuses every result while `refusing` is set, as a store at its memory
 /// ceiling does.
 #[derive(Default, MetricsComponent)]
@@ -267,7 +470,7 @@ async fn fixture_with_state_manager(
         None,
         None, // worker_outcome_tripwire
         Arc::new(Notify::new()),
-        10,
+        WORKER_TIMEOUT_S,
         60,
         0,
         Arc::new(WorkerRegistry::new()),

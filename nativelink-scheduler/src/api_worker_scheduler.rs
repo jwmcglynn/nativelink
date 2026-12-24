@@ -4376,9 +4376,25 @@ impl WorkerScheduler for ApiWorkerScheduler {
             let _permit = self.action_update_permits.acquire().await.map_err(|err| {
                 make_err!(Code::Internal, "action update semaphore closed: {err}")
             })?;
-            prepared
-                .write(manager.as_ref(), worker_id, operation_id)
-                .await
+            // The worker's messages wait behind this one while its keepalives
+            // keep it in the pool, so a write that never ends would strand
+            // everything it runs. Given up here, the write counts as refused:
+            // the sweep writes the result, and the worker goes on. Waiting
+            // for the lock or a permit is not limited: that is not a hang of
+            // this write.
+            let limit = Duration::from_secs(self.worker_timeout_s);
+            tokio::time::timeout(
+                limit,
+                prepared.write(manager.as_ref(), worker_id, operation_id),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(make_err!(
+                    Code::DeadlineExceeded,
+                    "Writing the update of operation {operation_id} did not end within {}s",
+                    self.worker_timeout_s
+                ))
+            })
         } else {
             Ok(())
         };
